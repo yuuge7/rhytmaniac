@@ -2,13 +2,17 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive_io.dart';
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
+import '../core/models/analysis.dart';
 import '../core/models/beatmap.dart';
 import '../core/models/progress.dart';
 import '../core/models/score.dart';
 import '../core/models/song.dart';
 import '../core/util/ids.dart';
+import '../core/util/sane.dart';
+import 'import_service.dart';
 import 'library_repository.dart';
 import 'settings.dart';
 import 'storage.dart';
@@ -34,6 +38,10 @@ class NotAPackException extends FormatException {
 /// manifest.json            {formatVersion, type: "songpack", songs: [Song]}
 /// songs/<id>/source.<ext>, cover.jpg, analysis.json, maps/<beatmapId>.json
 /// ```
+///
+/// Packs come from other people, so nothing in them is trusted: ids become
+/// folder names here and are checked first, and only the files listed above
+/// are taken over.
 ///
 /// Profile (`*.rhprofile.zip`): manifest {type: "profile"}, profile.json with
 /// player, portable settings, scores and per-song stats; optionally the full
@@ -62,7 +70,7 @@ class PackService {
     await for (final e in dir.list(recursive: true)) {
       if (e is! File) continue;
       final rel = p.relative(e.path, from: dir.path).replaceAll('\\', '/');
-      if (rel.endsWith('.tmp') || rel == 'pcm.raw') continue;
+      if (rel.endsWith('.tmp') || rel == 'pcm.raw' || rel == '.importing') continue;
       // Media is already compressed; storing it saves time.
       final compress = rel.endsWith('.json');
       await zip.addFile(e, 'songs/${song.id}/$rel', compress ? 6 : 0);
@@ -81,7 +89,7 @@ class PackService {
         'type': 'songpack',
         'app': 'Rhytmaniac',
         'createdAt': DateTime.now().toUtc().toIso8601String(),
-        'songs': songs.map((s) => s.toJson()).toList(),
+        'songs': songs.map(_shared).toList(),
       }),
     ));
     for (final s in songs) {
@@ -90,6 +98,14 @@ class PackService {
     await zip.close();
     return out;
   }
+
+  /// A song as someone else gets it: without how often it was played, whether
+  /// it's a favourite and the offset that suits one phone.
+  static Map<String, dynamic> _shared(Song s) => s.toJson()
+    ..remove('playCount')
+    ..remove('lastPlayedAt')
+    ..remove('offsetMs')
+    ..remove('favorite');
 
   Future<String> exportProfile({
     required PlayerProfile profile,
@@ -148,67 +164,165 @@ class PackService {
     return out;
   }
 
-  /// Extracts [zipPath] and returns the folder plus its parsed manifest.
+  static final _safeId = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
+
+  /// Whether [name] is just a file name: no folder, no way out of one.
+  static bool _isFileName(String name) =>
+      name.isNotEmpty && name.length <= 200 && name != '.' && name != '..' && !name.contains(RegExp(r'[/\\\x00]'));
+
+  /// Extracts [zipPath] and returns the folder plus its parsed manifest. The
+  /// caller deletes the folder.
   Future<(Directory, Map<String, dynamic>)> _extract(String zipPath) async {
     final dir = Directory(p.join(_paths.tmpDir, 'import_${newId()}'));
-    await dir.create(recursive: true);
-    var source = zipPath;
-    if (!source.toLowerCase().endsWith('.zip')) {
-      source = p.join(_paths.tmpDir, '${newId()}.zip');
-      await File(zipPath).copy(source);
+    // The archive helper picks its decoder from the extension.
+    final copy = zipPath.toLowerCase().endsWith('.zip') ? null : File('${dir.path}.zip');
+    try {
+      await dir.create(recursive: true);
+      if (copy != null) await File(zipPath).copy(copy.path);
+      await unzipUntrusted(copy?.path ?? zipPath, dir.path);
+      final manifestFile = File(p.join(dir.path, 'manifest.json'));
+      if (!await manifestFile.exists()) throw const NotAPackException();
+      final manifest = jsonDecode(await manifestFile.readAsString());
+      if (manifest is! Map<String, dynamic>) throw const NotAPackException();
+      if (intOr(manifest['formatVersion'], 1) > formatVersion) {
+        throw const FormatException('This file was made by a newer version of Rhytmaniac');
+      }
+      return (dir, manifest);
+    } on ArchiveException {
+      await _tidy(dir);
+      throw const FormatException('This file is damaged, or not a Rhytmaniac pack or profile');
+    } catch (_) {
+      await _tidy(dir);
+      rethrow;
+    } finally {
+      if (copy != null) await _tidy(copy);
     }
-    await extractFileToDisk(source, dir.path);
-    final manifestFile = File(p.join(dir.path, 'manifest.json'));
-    if (!await manifestFile.exists()) {
-      throw const NotAPackException();
+  }
+
+  static Future<void> _tidy(FileSystemEntity e) async {
+    try {
+      if (await e.exists()) await e.delete(recursive: true);
+    } on FileSystemException {
+      // It's in the scratch folder, which is cleared at every start.
     }
-    final manifest = jsonDecode(await manifestFile.readAsString()) as Map<String, dynamic>;
-    final v = manifest['formatVersion'] as int? ?? 1;
-    if (v > formatVersion) throw const FormatException('This file was made by a newer version of Rhytmaniac');
-    return (dir, manifest);
+  }
+
+  /// The difficulties in an extracted song folder. One that can't be read is
+  /// left out rather than taking the others with it.
+  Future<List<Beatmap>> _readMaps(Directory song) async {
+    final dir = Directory(p.join(song.path, 'maps'));
+    if (!await dir.exists()) return const [];
+    final maps = <Beatmap>[];
+    await for (final f in dir.list()) {
+      if (f is! File || !f.path.endsWith('.json')) continue;
+      try {
+        maps.add(Beatmap.fromJson(await readJsonFile(f.path)));
+      } on FormatException {
+        continue;
+      } on TypeError {
+        continue;
+      }
+    }
+    return maps;
+  }
+
+  Future<SongAnalysis?> _readAnalysis(Directory song) async {
+    try {
+      return SongAnalysis.fromJson(await readJsonFile(p.join(song.path, 'analysis.json')));
+    } on FileSystemException {
+      return null;
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
+    }
   }
 
   /// Imports songs from an extracted folder. Songs already present (same
-  /// audio hash) only receive the difficulties they don't have yet.
-  Future<(int songs, int maps)> _importSongs(Directory root, List<dynamic> songJson) async {
+  /// audio hash) only receive the difficulties they don't have yet. [mine]
+  /// keeps play counts, favourites and offsets: the player's own library
+  /// coming back, not someone else's songs.
+  Future<(int songs, int maps)> _importSongs(Directory root, List<dynamic> songJson, {required bool mine}) async {
     var songsAdded = 0, mapsAdded = 0;
-    final existingMaps = (await repo.beatmaps()).map((b) => b.id).toSet();
+    // Which song each difficulty here belongs to.
+    final owner = {for (final b in await repo.beatmaps()) b.id: b.songId};
+
+    /// [map] for song [songId], or null when that song already has it. An id
+    /// that is unusable or taken by another song's difficulty is replaced:
+    /// saving under it would take that one's place in the index. The new id
+    /// follows from the old one, so importing the pack again finds it.
+    Beatmap? adopt(Beatmap map, String songId) {
+      if (owner[map.id] == songId) return null;
+      var id = map.id;
+      if (!_safeId.hasMatch(id) || owner.containsKey(id)) {
+        id = sha1.convert(utf8.encode('$songId/$id')).toString();
+        if (owner[id] == songId) return null;
+      }
+      owner[id] = songId;
+      return Beatmap.fromJson({...map.toJson(), 'id': id, 'songId': songId});
+    }
+
     for (final raw in songJson) {
       final incoming = Song.fromJson((raw as Map).cast<String, dynamic>());
+      if (!_safeId.hasMatch(incoming.id) || !_isFileName(incoming.sourceFile)) {
+        throw const FormatException('This pack is damaged: it names files outside itself');
+      }
       final src = Directory(p.join(root.path, 'songs', incoming.id));
       if (!await src.exists()) continue;
-      final existing = await repo.songByHash(incoming.contentHash);
-      final mapsDir = Directory(p.join(src.path, 'maps'));
+      final source = File(p.join(src.path, incoming.sourceFile));
+      final hasSource = await source.exists();
+      // Scores and duplicates go by this, so it comes from the audio itself.
+      final hash = hasSource ? await ImportService.contentHash(source) : incoming.contentHash;
+      final existing = await repo.songByHash(hash);
+      final maps = await _readMaps(src);
       if (existing != null) {
-        if (await mapsDir.exists()) {
-          await for (final f in mapsDir.list()) {
-            if (f is! File || !f.path.endsWith('.json')) continue;
-            final map = Beatmap.fromJson(await readJsonFile(f.path));
-            if (existingMaps.contains(map.id)) continue;
-            final rebased = Beatmap.fromJson({...map.toJson(), 'songId': existing.id});
-            await repo.saveBeatmap(rebased);
-            mapsAdded++;
-          }
+        for (final m in maps) {
+          final map = adopt(m, existing.id);
+          if (map == null) continue;
+          await repo.saveBeatmap(map);
+          mapsAdded++;
         }
         continue;
       }
-      // Keep the id unless it collides with a different local song.
-      final id = (await repo.song(incoming.id)) == null ? incoming.id : newId();
-      final dest = Directory(_paths.songDir(id));
-      await _copyDir(src, dest);
-      final song = Song.fromJson({...incoming.toJson(), 'id': id, 'addedAt': DateTime.now().toUtc().toIso8601String()});
-      await repo.putSong(song);
-      final destMaps = Directory(_paths.mapsDir(id));
-      if (await destMaps.exists()) {
-        await for (final f in destMaps.list()) {
-          if (f is! File || !f.path.endsWith('.json')) continue;
-          final map = Beatmap.fromJson(await readJsonFile(f.path));
-          final fixed = map.songId == id ? map : Beatmap.fromJson({...map.toJson(), 'songId': id});
-          await repo.saveBeatmap(fixed);
-          mapsAdded++;
+      if (!hasSource) continue;
+
+      // Keep the id unless a different local song has it.
+      final taken = await repo.song(incoming.id) != null || await Directory(_paths.songDir(incoming.id)).exists();
+      final id = taken ? newId() : incoming.id;
+      try {
+        await repo.beginImport(id);
+        await source.copy(_paths.sourceFile(id, incoming.sourceFile));
+        var cover = incoming.coverFile;
+        if (cover != null) {
+          final file = _isFileName(cover) ? File(p.join(src.path, cover)) : null;
+          if (file != null && await file.exists()) {
+            await file.copy(_paths.coverFile(id, cover));
+          } else {
+            cover = null;
+          }
         }
+        final analysis = await _readAnalysis(src);
+        if (analysis != null) await repo.saveAnalysis(id, analysis);
+        var added = 0;
+        for (final m in maps) {
+          final map = adopt(m, id);
+          if (map == null) continue;
+          await repo.saveBeatmap(map);
+          added++;
+        }
+        await repo.finishImport(Song.fromJson({
+          ...(mine ? incoming.toJson() : _shared(incoming)),
+          'id': id,
+          'contentHash': hash,
+          'coverFile': cover,
+          'addedAt': DateTime.now().toUtc().toIso8601String(),
+        }));
+        mapsAdded += added;
+        songsAdded++;
+      } catch (_) {
+        await repo.deleteSong(id);
+        rethrow;
       }
-      songsAdded++;
     }
     return (songsAdded, mapsAdded);
   }
@@ -219,10 +333,10 @@ class PackService {
       if (manifest['type'] != 'songpack') {
         throw const FormatException('This is a profile file. Import it from the Profile tab.');
       }
-      final (songs, maps) = await _importSongs(dir, manifest['songs'] as List? ?? const []);
+      final (songs, maps) = await _importSongs(dir, manifest['songs'] as List? ?? const [], mine: false);
       return PackImportResult(songsAdded: songs, mapsAdded: maps);
     } finally {
-      await dir.delete(recursive: true);
+      await _tidy(dir);
     }
   }
 
@@ -234,68 +348,71 @@ class PackService {
       if (manifest['type'] != 'profile') {
         throw const FormatException('This is a song pack. Import it from the Library tab.');
       }
-      var songs = 0, maps = 0;
-      if (manifest['includesLibrary'] == true) {
-        (songs, maps) = await _importSongs(dir, manifest['songs'] as List? ?? const []);
-      }
+
+      // Read all of it before changing anything: a damaged file must not
+      // leave half a profile behind.
       final profileJson = await readJsonFile(p.join(dir.path, 'profile.json'));
       final player = PlayerProfile.fromJson((profileJson['player'] as Map?)?.cast<String, dynamic>());
+      final settingsJson = {...?(profileJson['settings'] as Map?)?.cast<String, dynamic>()};
+      AppSettings.deviceKeys.forEach(settingsJson.remove);
+      final settings = AppSettings.fromJson(settingsJson, base: current);
+      final incomingScores = [
+        for (final raw in profileJson['scores'] as List? ?? const [])
+          ScoreRecord.fromJson((raw as Map).cast<String, dynamic>()),
+      ];
+      final incomingProgress = Progress.fromJson((profileJson['progress'] as Map?)?.cast<String, dynamic>());
+      final incomingCollections = <String, List<Object?>>{
+        for (final e in ((profileJson['collections'] as Map?) ?? const {}).entries) e.key as String: e.value as List,
+      };
+      final songStats = [
+        for (final raw in profileJson['songStats'] as List? ?? const []) (raw as Map).cast<String, dynamic>(),
+      ];
+
+      var songs = 0, maps = 0;
+      if (manifest['includesLibrary'] == true) {
+        (songs, maps) = await _importSongs(dir, manifest['songs'] as List? ?? const [], mine: true);
+      }
       await repo.saveProfile(player);
-      final settings = AppSettings.fromJson((profileJson['settings'] as Map?)?.cast<String, dynamic>(), base: current);
       await repo.saveSettings(settings);
 
       // Re-link scores to local songs by audio hash.
       final localByHash = {for (final s in await repo.songs()) s.contentHash: s};
-      final scores = (profileJson['scores'] as List? ?? const []).map((raw) {
-        final s = ScoreRecord.fromJson((raw as Map).cast<String, dynamic>());
-        final local = localByHash[s.songHash];
-        if (local == null || local.id == s.songId) return s;
-        return ScoreRecord.fromJson({...s.toJson(), 'songId': local.id});
-      });
-      final added = await repo.addScoresIfMissing(scores);
+      final added = await repo.addScoresIfMissing([
+        for (final s in incomingScores)
+          ScoreRecord.fromJson({
+            ...s.toJson(),
+            'songId': localByHash[s.songHash]?.id ?? s.songId,
+            // Replays stay on the device that recorded them.
+            'hasReplay': _safeId.hasMatch(s.id) && await File(_paths.replayFile(s.id)).exists(),
+          }),
+      ]);
 
-      final incomingProgress = Progress.fromJson((profileJson['progress'] as Map?)?.cast<String, dynamic>());
       await repo.saveProgress((await repo.progress()).merge(incomingProgress));
 
       final collections = await repo.collections();
-      ((profileJson['collections'] as Map?) ?? const {}).forEach((name, hashes) {
+      incomingCollections.forEach((name, hashes) {
         final ids = [
-          for (final h in (hashes as List))
+          for (final h in hashes)
             if (localByHash[h] != null) localByHash[h]!.id,
         ];
-        collections[name as String] = {...?collections[name], ...ids}.toList();
+        collections[name] = {...?collections[name], ...ids}.toList();
       });
       await repo.saveCollections(collections);
 
-      for (final raw in profileJson['songStats'] as List? ?? const []) {
-        final st = (raw as Map).cast<String, dynamic>();
+      for (final st in songStats) {
         final local = localByHash[st['contentHash']];
         if (local == null) continue;
-        final plays = (st['playCount'] as num?)?.toInt() ?? 0;
+        final plays = intOr(st['playCount'], 0, min: 0);
         final last = DateTime.tryParse(st['lastPlayedAt'] as String? ?? '')?.toLocal();
         await repo.putSong(local.copyWith(
           playCount: plays > local.playCount ? plays : local.playCount,
           lastPlayedAt: (last != null && (local.lastPlayedAt == null || last.isAfter(local.lastPlayedAt!))) ? last : null,
-          offsetMs: local.offsetMs == 0 ? (st['offsetMs'] as num?)?.toDouble() : null,
+          offsetMs: local.offsetMs == 0 ? finiteOrNull(st['offsetMs'], min: -2000, max: 2000) : null,
         ));
       }
       return PackImportResult(songsAdded: songs, mapsAdded: maps, scoresAdded: added, settingsApplied: true);
     } finally {
-      await dir.delete(recursive: true);
-    }
-  }
-
-  static Future<void> _copyDir(Directory from, Directory to) async {
-    await to.create(recursive: true);
-    await for (final e in from.list(recursive: true)) {
-      final rel = p.relative(e.path, from: from.path);
-      final target = p.join(to.path, rel);
-      if (e is Directory) {
-        await Directory(target).create(recursive: true);
-      } else if (e is File) {
-        await File(target).parent.create(recursive: true);
-        await e.copy(target);
-      }
+      await _tidy(dir);
     }
   }
 }

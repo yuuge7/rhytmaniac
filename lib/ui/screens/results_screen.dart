@@ -265,8 +265,9 @@ class _ResultsScreenState extends ConsumerState<ResultsScreen> {
                 final lib = ref.read(libraryProvider.notifier);
                 final song = ref.read(libraryProvider).song(r.song.id);
                 if (song == null) return;
-                await lib.updateSong(song.copyWith(offsetMs: song.offsetMs + mean));
+                // First, so a second tap can't add it again.
                 setState(() => _offsetApplied = true);
+                await lib.updateSong(song.copyWith(offsetMs: song.offsetMs + mean));
               },
               child: const Text('Apply to song'),
             ),

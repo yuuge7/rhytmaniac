@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:developer' show Timeline;
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -38,6 +40,9 @@ class _CalibrationScreenState extends ConsumerState<CalibrationScreen> with Sing
   final _clock = SongClock();
   final List<double> _taps = [];
   bool _running = false;
+  bool _starting = false;
+  String? _error;
+  StreamSubscription<MusicEvent>? _events;
   bool _showPulse = true;
   OffsetEstimate? _estimate;
   double _now = 0;
@@ -50,7 +55,9 @@ class _CalibrationScreenState extends ConsumerState<CalibrationScreen> with Sing
       setState(() => _now = _clock.audioTimeMs);
       if (_now > firstBeatMs + beats * beatMs + 500) _stop();
     });
-    _prepare();
+    _prepare().catchError((Object e) {
+      if (mounted) setState(() => _error = 'Could not play the metronome: $e');
+    });
   }
 
   Future<void> _prepare() async {
@@ -75,38 +82,52 @@ class _CalibrationScreenState extends ConsumerState<CalibrationScreen> with Sing
       lease.release();
       return;
     }
+    _events = lease.player.events.listen((e) {
+      // A call or the home screen: taps would go against a silent clock.
+      if (e.type == MusicEventType.interrupted && _running) _stop();
+    });
     setState(() => _lease = lease);
   }
 
   @override
   void dispose() {
     _ticker.dispose();
+    _events?.cancel();
     _lease?.release();
     super.dispose();
   }
 
   Future<void> _start() async {
-    if (_audio == null) return;
-    _lease!.reclaim();
-    _taps.clear();
-    _estimate = null;
-    await _player.seek(0);
-    _clock.start(0);
-    _player.play();
-    _ticker.start();
-    setState(() => _running = true);
+    if (_audio == null || _running || _starting) return;
+    _starting = true;
+    try {
+      _lease!.reclaim();
+      _taps.clear();
+      _estimate = null;
+      await _player.seek(0);
+      if (!mounted) return;
+      _clock.start(0);
+      _player.play();
+      _ticker.start();
+      setState(() => _running = true);
+    } finally {
+      _starting = false;
+    }
   }
 
   Future<void> _stop() async {
-    await _audio?.pause();
     _ticker.stop();
     if (mounted) setState(() => _running = false);
+    await _audio?.pause();
   }
 
-  void _tap() {
+  void _tap(PointerDownEvent e) {
     if (!_running) return;
+    // The touch happened a little before this frame got to it; the game
+    // judges by the same timestamp, so the offset must be measured with it.
+    final age = (Timeline.now - e.timeStamp.inMicroseconds) / 1000;
     HapticFeedback.selectionClick();
-    _taps.add(_clock.audioTimeMs);
+    _taps.add(_clock.audioTimeMs - (age > 0 && age < 100 ? age : 0));
     setState(() => _estimate = estimateOffset(_taps, firstBeatMs: firstBeatMs, beatMs: beatMs));
   }
 
@@ -140,7 +161,7 @@ class _CalibrationScreenState extends ConsumerState<CalibrationScreen> with Sing
             child: Padding(
               padding: const EdgeInsets.all(Space.gutter),
               child: Listener(
-                onPointerDown: (_) => _tap(),
+                onPointerDown: _tap,
                 child: Container(
                   decoration: BoxDecoration(
                     color: Color.lerp(Palette.surface, Palette.raised, _showPulse ? pulse : 0),
@@ -155,9 +176,10 @@ class _CalibrationScreenState extends ConsumerState<CalibrationScreen> with Sing
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      est == null
+                      _error ?? (est == null
                           ? '${_taps.length} taps'
-                          : '${est.samples} taps · ±${est.deviationMs.round()} ms spread${est.offsetMs > 0 ? ' · you hear it late' : ''}',
+                          : '${est.samples} taps · ±${est.deviationMs.round()} ms spread${est.offsetMs > 0 ? ' · you hear it late' : ''}'),
+                      textAlign: TextAlign.center,
                       style: AppText.body(13.5, color: Palette.mist),
                     ),
                     const SizedBox(height: 18),

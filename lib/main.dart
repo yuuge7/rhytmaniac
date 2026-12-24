@@ -29,6 +29,7 @@ Future<void> main() async {
   await paths.cleanTmp();
   final db = await AppDatabase.open(paths.databaseFile);
   final repo = LibraryRepository(paths, db);
+  await repo.cleanUnfinishedImports();
 
   final services = AppServices(
     paths: paths,

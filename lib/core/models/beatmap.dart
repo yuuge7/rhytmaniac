@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import '../util/sane.dart';
 import 'difficulty.dart';
 import 'timing.dart';
 
@@ -31,13 +32,14 @@ class TileNote {
         if (endTimeMs != null) 'endTimeMs': _r1(endTimeMs!),
       };
 
-  factory TileNote.fromJson(Map<String, dynamic> j) {
-    final type = j['type'] as String? ?? 'tap';
-    return TileNote(
-      timeMs: (j['timeMs'] as num).toDouble(),
-      lane: (j['lane'] as num).toInt(),
-      endTimeMs: type == 'hold' ? (j['endTimeMs'] as num?)?.toDouble() : null,
-    );
+  /// Null for a note that can't be played: no usable time, or a lane the map
+  /// doesn't have.
+  static TileNote? tryFromJson(Map<String, dynamic> j, {required int lanes}) {
+    final time = songTimeOrNull(j['timeMs']);
+    final lane = intOr(j['lane'], -1);
+    if (time == null || lane < 0 || lane >= lanes) return null;
+    final end = j['type'] == 'hold' ? songTimeOrNull(j['endTimeMs']) : null;
+    return TileNote(timeMs: time, lane: lane, endTimeMs: end != null && end > time ? end : null);
   }
 }
 
@@ -103,11 +105,18 @@ class CircleObject {
     return repeats.isOdd ? Point2(x, y) : path!.last;
   }
 
+  /// More passes than any real slider makes.
+  static const maxRepeats = 1000;
+
+  /// A slider asking for more ticks than this gets none.
+  static const maxTicks = 5000;
+
   /// Song times of the slider ticks, in order.
   List<double> tickTimes() {
     final step = tickMs;
     if (!isSlider || step == null || step <= 1 || endTimeMs == null) return const [];
     final span = spanMs;
+    if (span / step * (repeats + 1) > maxTicks) return const [];
     final offsets = <double>[];
     for (var d = step; d < span - 10; d += step) {
       offsets.add(d);
@@ -190,20 +199,46 @@ class CircleObject {
         if (endTimeMs != null) 'endTimeMs': _r1(endTimeMs!),
       };
 
-  factory CircleObject.fromJson(Map<String, dynamic> j) => CircleObject(
-        type: CircleObjectType.values.asNameMap()[j['type']] ?? CircleObjectType.circle,
-        timeMs: (j['timeMs'] as num).toDouble(),
-        x: (j['x'] as num).toDouble(),
-        y: (j['y'] as num).toDouble(),
-        comboIndex: (j['comboIndex'] as num?)?.toInt() ?? 0,
-        path: (j['path'] as List?)
-            ?.map((p) => Point2(((p as List)[0] as num).toDouble(), (p[1] as num).toDouble()))
-            .toList(),
-        endTimeMs: (j['endTimeMs'] as num?)?.toDouble(),
-        repeats: (j['repeats'] as num?)?.toInt() ?? 0,
-        tickMs: (j['tickMs'] as num?)?.toDouble(),
-        curve: SliderPathKind.values.asNameMap()[j['curve']] ?? SliderPathKind.bezier,
-      );
+  /// Null for an object without a usable time or place. A slider or spinner
+  /// that has no length becomes a circle.
+  static CircleObject? tryFromJson(Map<String, dynamic> j) {
+    double? coordinate(Object? v) => finiteOrNull(v, min: -4, max: 5);
+    final time = songTimeOrNull(j['timeMs']);
+    final x = coordinate(j['x']), y = coordinate(j['y']);
+    if (time == null || x == null || y == null) return null;
+    final combo = intOr(j['comboIndex'], 0, min: 0);
+    final type = CircleObjectType.values.asNameMap()[j['type']] ?? CircleObjectType.circle;
+    final end = songTimeOrNull(j['endTimeMs']);
+    final path = <Point2>[];
+    if (type == CircleObjectType.slider) {
+      for (final p in j['path'] as List? ?? const []) {
+        if (p is! List || p.length < 2) continue;
+        final px = coordinate(p[0]), py = coordinate(p[1]);
+        if (px != null && py != null) path.add(Point2(px, py));
+      }
+    }
+    if (type == CircleObjectType.circle ||
+        end == null ||
+        end <= time ||
+        (type == CircleObjectType.slider && path.length < 2)) {
+      return CircleObject(type: CircleObjectType.circle, timeMs: time, x: x, y: y, comboIndex: combo);
+    }
+    if (type == CircleObjectType.spinner) {
+      return CircleObject(type: type, timeMs: time, x: x, y: y, comboIndex: combo, endTimeMs: end);
+    }
+    return CircleObject(
+      type: type,
+      timeMs: time,
+      x: x,
+      y: y,
+      comboIndex: combo,
+      path: path,
+      endTimeMs: end,
+      repeats: intOr(j['repeats'], 0, min: 0, max: maxRepeats),
+      tickMs: finiteOrNull(j['tickMs'], min: 0),
+      curve: SliderPathKind.values.asNameMap()[j['curve']] ?? SliderPathKind.bezier,
+    );
+  }
 }
 
 class Point2 {
@@ -386,6 +421,19 @@ class Beatmap {
     }
     final mode = GameMode.values.byName(j['mode'] as String);
     final objects = (j['objects'] as List).cast<Map<String, dynamic>>();
+    final difficulty = DifficultyParams.fromJson((j['difficulty'] as Map).cast<String, dynamic>());
+    final tiles = <TileNote>[
+      if (mode == GameMode.tiles)
+        for (final o in objects) ?TileNote.tryFromJson(o, lanes: difficulty.lanes),
+    ];
+    if (!_inOrder(tiles, (n) => n.timeMs)) {
+      tiles.sort((a, b) => a.timeMs != b.timeMs ? a.timeMs.compareTo(b.timeMs) : a.lane.compareTo(b.lane));
+    }
+    final circles = <CircleObject>[
+      if (mode == GameMode.circles)
+        for (final o in objects) ?CircleObject.tryFromJson(o),
+    ];
+    if (!_inOrder(circles, (o) => o.timeMs)) circles.sort((a, b) => a.timeMs.compareTo(b.timeMs));
     return Beatmap(
       formatVersion: version,
       id: j['id'] as String,
@@ -393,20 +441,27 @@ class Beatmap {
       mode: mode,
       name: j['name'] as String? ?? 'Untitled',
       metadata: BeatmapMetadata.fromJson((j['metadata'] as Map?)?.cast<String, dynamic>() ?? const {}),
-      difficulty: DifficultyParams.fromJson((j['difficulty'] as Map).cast<String, dynamic>()),
+      difficulty: difficulty,
       seed: (j['seed'] as num?)?.toInt() ?? 0,
-      starRating: (j['starRating'] as num?)?.toDouble() ?? 0,
+      starRating: finiteOr(j['starRating'], 0, min: 0, max: 1000),
       edited: j['edited'] as bool? ?? false,
       createdAt: DateTime.tryParse(j['createdAt'] as String? ?? '') ?? DateTime.now(),
-      tileNotes: mode == GameMode.tiles ? objects.map(TileNote.fromJson).toList() : const [],
-      circleObjects: mode == GameMode.circles ? objects.map(CircleObject.fromJson).toList() : const [],
+      tileNotes: tiles,
+      circleObjects: circles,
       timing: (j['timing'] as List? ?? const [])
           .map((t) => TimingPoint.fromJson((t as Map).cast<String, dynamic>()))
           .toList(),
-      kiai: (j['kiai'] as List? ?? const []).map(TimeSpan.fromJson).toList(),
+      kiai: [for (final k in j['kiai'] as List? ?? const []) ?TimeSpan.tryFromJson(k)],
       origin: j['origin'] as String?,
     );
   }
+}
+
+bool _inOrder<T>(List<T> items, double Function(T) timeOf) {
+  for (var i = 1; i < items.length; i++) {
+    if (timeOf(items[i]) < timeOf(items[i - 1])) return false;
+  }
+  return true;
 }
 
 double _r1(double v) => (v * 10).roundToDouble() / 10;

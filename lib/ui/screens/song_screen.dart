@@ -89,9 +89,14 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
       _preview = lease;
       final p = lease.player;
       final start = song.previewStartMs.clamp(0.0, math.max(0.0, song.durationMs - 8000)).toDouble();
+      // Left, or another screen took the music, while waiting.
+      bool stale() => !lease.current || _preview != lease;
       await p.seek(start);
+      if (stale()) return;
       await p.setVolume(0);
+      if (stale()) return;
       await p.play();
+      if (stale()) return;
       final target = ref.read(settingsProvider).musicVolume * 0.8;
       var step = 0;
       _fade?.cancel();
@@ -105,7 +110,9 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
       });
       _previewEvents = p.events.listen((e) {
         if (e.type == MusicEventType.completed && lease.current && _preview == lease) {
-          p.seek(start).then((_) => p.play());
+          p.seek(start).then((_) {
+            if (!stale()) p.play();
+          });
         }
       });
     } catch (_) {
@@ -130,12 +137,29 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
     return Navigator.of(context).push(route);
   }
 
+  bool _opening = false;
+
+  /// Runs [open] unless a tap before it is still loading its screen.
+  Future<void> _once(Future<void> Function() open) async {
+    if (_opening) return;
+    _opening = true;
+    try {
+      await open();
+    } catch (e) {
+      if (mounted) showMessage(context, 'Could not open this: $e');
+    } finally {
+      _opening = false;
+    }
+  }
+
   Future<void> _watchReplay(Song song, ScoreRecord s) async {
     final b = ref.read(libraryProvider).beatmaps.where((m) => m.id == s.beatmapId).firstOrNull;
     if (b == null) return;
+    final repo = ref.read(servicesProvider).repo;
     final map = await _load(b);
-    final replay = await ref.read(servicesProvider).repo.loadReplay(s.id);
-    if (map == null || !mounted) return;
+    if (map == null) return;
+    final replay = await repo.loadReplay(s.id);
+    if (!mounted) return;
     if (replay == null) {
       showMessage(context, 'This replay is no longer on the device.');
       return;
@@ -145,15 +169,19 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
     ));
   }
 
-  /// Star ratings recomputed for the current speed mod, keyed "id@rate".
+  /// Star ratings recomputed for the current speed mod, keyed by [_rateKey].
   final Map<String, double> _rated = {};
   String? _ratingFor;
+
+  /// Stored stars are part of it: editing a map changes them, and then the
+  /// old rating no longer counts.
+  static String _rateKey(BeatmapSummary b, double rate) => '${b.id}@${b.stars}@${b.objectCount}@$rate';
 
   Future<void> _rateAll(List<BeatmapSummary> maps, double rate, String batch) async {
     _ratingFor = batch;
     final repo = ref.read(servicesProvider).repo;
     for (final b in maps) {
-      final key = '${b.id}@$rate';
+      final key = _rateKey(b, rate);
       if (_rated.containsKey(key)) continue;
       try {
         final map = await repo.loadBeatmap(b.songId, b.id);
@@ -196,15 +224,20 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
       isScrollControlled: true,
       builder: (_) => PracticeSheet(song: song, analysis: analysis),
     );
-    if (r != null) await _play(song, b, loop: (r.startMs, r.endMs), rate: r.rate);
+    if (r != null && mounted) await _play(song, b, loop: (r.startMs, r.endMs), rate: r.rate);
   }
 
   Future<void> _edit(Song song, BeatmapSummary b) async {
+    final repo = ref.read(servicesProvider).repo;
     final map = await _load(b);
-    final analysis = await ref.read(servicesProvider).repo.analysis(song.id);
-    if (map == null || analysis == null || !mounted) return;
+    if (map == null) return;
+    final analysis = await repo.analysis(song.id);
+    if (!mounted) return;
+    if (analysis == null) return _needsAnalysis();
     await _open(MaterialPageRoute<void>(builder: (_) => EditorScreen(song: song, map: map, analysis: analysis)));
   }
+
+  void _needsAnalysis() => showMessage(context, 'The beat analysis of this song is missing. Use “Analyze again” in the menu.');
 
   Future<void> _delete(BeatmapSummary b) async {
     final ok = await showDialog<bool>(
@@ -218,26 +251,36 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
         ],
       ),
     );
-    if (ok == true) {
+    if (ok == true && mounted) {
       await ref.read(libraryProvider.notifier).deleteBeatmap(b);
-      if (_selectedId == b.id) setState(() => _selectedId = null);
+      if (mounted && _selectedId == b.id) setState(() => _selectedId = null);
     }
   }
 
   Future<void> _newDifficulty(Song song, GameMode mode) async {
     final analysis = await ref.read(servicesProvider).repo.analysis(song.id);
-    if (analysis == null || !mounted) return;
+    if (!mounted) return;
+    if (analysis == null) return _needsAnalysis();
     final map = await showModalBottomSheet<Beatmap>(
       context: context,
       isScrollControlled: true,
       builder: (_) => GenerateSheet(song: song, analysis: analysis, mode: mode),
     );
-    if (map != null) {
+    if (map != null && mounted) {
+      final progress = ref.read(progressProvider.notifier);
       await ref.read(libraryProvider.notifier).saveBeatmap(map);
-      setState(() => _selectedId = map.id);
-      final medals = await ref.read(progressProvider.notifier).bump(Counters.mapsGenerated);
+      if (mounted) setState(() => _selectedId = map.id);
+      final medals = await progress.bump(Counters.mapsGenerated);
       if (mounted) announceMedals(context, medals);
     }
+  }
+
+  /// Changes the song as it is now; it may have changed (a play counted, a
+  /// new analysis) since the dialog that asks for this was opened.
+  Future<void> _updateSong(Song Function(Song) change) async {
+    if (!mounted) return;
+    final song = ref.read(libraryProvider).song(widget.songId);
+    if (song != null) await ref.read(libraryProvider.notifier).updateSong(change(song));
   }
 
   Future<void> _editInfo(Song song) async {
@@ -258,12 +301,11 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
         ],
       ),
     );
-    if (ok == true) {
-      await ref.read(libraryProvider.notifier).updateSong(song.copyWith(
-            title: title.text.trim().isEmpty ? song.title : title.text.trim(),
-            artist: artist.text.trim(),
-          ));
-    }
+    if (ok != true) return;
+    await _updateSong((s) => s.copyWith(
+          title: title.text.trim().isEmpty ? s.title : title.text.trim(),
+          artist: artist.text.trim(),
+        ));
   }
 
   /// Pick which collections hold this song; new ones can be made here.
@@ -317,7 +359,7 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
         );
       }),
     );
-    if (r != null) await ref.read(collectionsProvider.notifier).setMembership(song.id, r);
+    if (r != null && mounted) await ref.read(collectionsProvider.notifier).setMembership(song.id, r);
   }
 
   Future<void> _songOffset(Song song) async {
@@ -332,7 +374,7 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
                 style: AppText.body(13.5, color: Palette.mist)),
             const SizedBox(height: 16),
             Center(child: Text('${value >= 0 ? '+' : ''}${value.round()} ms', style: AppText.data(22, color: Palette.bone))),
-            Slider(value: value.clamp(-200, 200), min: -200, max: 200, divisions: 400, onChanged: (v) => set(() => value = v)),
+            Slider(value: value.clamp(-200.0, 200.0), min: -200, max: 200, divisions: 400, onChanged: (v) => set(() => value = v)),
             Row(mainAxisAlignment: MainAxisAlignment.center, children: [
               IconButton(onPressed: () => set(() => value -= 1), icon: const Icon(Icons.remove_rounded)),
               TextButton(onPressed: () => set(() => value = 0), child: const Text('Reset')),
@@ -346,7 +388,7 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
         );
       }),
     );
-    if (ok == true) await ref.read(libraryProvider.notifier).updateSong(song.copyWith(offsetMs: value));
+    if (ok == true) await _updateSong((s) => s.copyWith(offsetMs: value));
   }
 
   Future<void> _deleteSong(Song song) async {
@@ -363,8 +405,9 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
     );
     if (ok == true && mounted) {
       _stopPreview();
+      final library = ref.read(libraryProvider.notifier);
       Navigator.of(context).pop();
-      await ref.read(libraryProvider.notifier).deleteSong(song.id);
+      await library.deleteSong(song.id);
     }
   }
 
@@ -379,7 +422,7 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
     final maps = lib.mapsFor(song.id, mode);
     final selected = maps.where((m) => m.id == _selectedId).firstOrNull ?? (maps.isEmpty ? null : maps[maps.length ~/ 2]);
     final mods = ref.watch(modsProvider);
-    final batch = '${mode.name}@${mods.rate}';
+    final batch = maps.map((m) => _rateKey(m, mods.rate)).join('|');
     if (mods.rate != 1.0 && _ratingFor != batch) {
       _ratingFor = batch;
       WidgetsBinding.instance.addPostFrameCallback((_) => _rateAll(maps, mods.rate, batch));
@@ -479,13 +522,16 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
                       child: Row(children: [
                         const Icon(Icons.auto_awesome_outlined, size: 18),
                         const SizedBox(width: 6),
-                        Text(mods.isDefault ? 'Mods' : mods.labels.join(' · '), overflow: TextOverflow.ellipsis),
+                        ConstrainedBox(
+                          constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.3),
+                          child: Text(mods.isDefault ? 'Mods' : mods.labels.join(' · '), maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
                       ]),
                     ),
                     const SizedBox(width: 10),
                     Expanded(
                       child: FilledButton.icon(
-                        onPressed: () => _play(song, selected),
+                        onPressed: () => _once(() => _play(song, selected)),
                         icon: const Icon(Icons.play_arrow_rounded),
                         label: Text('Play ${selected.name}', overflow: TextOverflow.ellipsis),
                       ),
@@ -545,7 +591,7 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
           SectionLabel(
             'Difficulties',
             trailing: TextButton.icon(
-              onPressed: () => _newDifficulty(song, mode),
+              onPressed: () => _once(() => _newDifficulty(song, mode)),
               icon: const Icon(Icons.add_rounded, size: 18),
               label: const Text('New'),
             ),
@@ -566,13 +612,13 @@ class _SongScreenState extends ConsumerState<SongScreen> with RouteAware {
                     ..sort((x, y) => y.score.compareTo(x.score)))
                   .take(5)
                   .toList(),
-              onReplay: (s) => _watchReplay(song, s),
+              onReplay: (s) => _once(() => _watchReplay(song, s)),
               onTap: () => setState(() => _selectedId = b.id),
-              onEdit: () => _edit(song, b),
-              onPractice: () => _practice(song, b),
+              onEdit: () => _once(() => _edit(song, b)),
+              onPractice: () => _once(() => _practice(song, b)),
               onDelete: () => _delete(b),
               rate: mods.rate,
-              ratedStars: mods.rate == 1.0 ? null : _rated['${b.id}@${mods.rate}'],
+              ratedStars: mods.rate == 1.0 ? null : _rated[_rateKey(b, mods.rate)],
             ),
         ],
       ),

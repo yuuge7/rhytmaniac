@@ -32,9 +32,12 @@ class CircleObjectState {
   Judgment? head;
   Judgment? tail;
 
-  /// Slider: milliseconds the ball was followed, and total tracked.
-  double followedMs = 0;
-  double trackedMs = 0;
+  /// Slider: how often the ball was checked, and how often it was followed.
+  int trackChecks = 0;
+  int followedChecks = 0;
+
+  /// Song time the ball counts from: when the head was hit or given up on.
+  double trackFrom = double.negativeInfinity;
   bool following = false;
 
   /// Spinner: accumulated rotation in radians, rotations past the required
@@ -233,6 +236,9 @@ class CirclesSession extends GameSession {
   void _judgeHead(CircleObjectState s, Judgment j, double timeMs, double? err) {
     s.head = j;
     s.hitAt = timeMs;
+    // A head nobody touched is given up on by whichever frame comes next;
+    // count from the moment its window closed instead.
+    s.trackFrom = err == null ? s.object.timeMs + windows.good * _rate : timeMs;
     processor.apply(j, errorMs: err, timeMs: s.object.timeMs);
     _emit(HitFeedback(timeMs: timeMs, judgment: j, errorMs: err, position: Point2(s.object.x, s.object.y)));
   }
@@ -254,10 +260,26 @@ class CirclesSession extends GameSession {
 
   double _lastUpdate = double.negativeInfinity;
 
+  /// Song ms between looks at whether a slider's ball is followed. They sit
+  /// at fixed times rather than on frames, so a replay at another frame rate
+  /// sees the same ones.
+  static const _followStepMs = 8.0;
+
+  /// Counts the follow checks of [s] between two updates.
+  void _trackBall(CircleObjectState s, double from, double to) {
+    final start = math.max(math.max(from, s.trackFrom), s.object.timeMs);
+    final end = math.min(to, s.object.endMs);
+    for (var k = (start / _followStepMs).floor() + 1; k * _followStepMs <= end; k++) {
+      s.trackChecks++;
+      if (_followed(s.ballAt(k * _followStepMs))) s.followedChecks++;
+    }
+  }
+
   @override
   void update(double timeMs) {
     applyDrain(timeMs);
-    final dt = _lastUpdate.isFinite ? math.max(0.0, timeMs - _lastUpdate) : 0.0;
+    final previous = _lastUpdate;
+    final dt = previous.isFinite ? math.max(0.0, timeMs - previous) : 0.0;
     _lastUpdate = timeMs;
     final goodSong = windows.good * _rate;
     while (_firstActive < objects.length && objects[_firstActive].done) {
@@ -276,7 +298,8 @@ class CirclesSession extends GameSession {
         }
         if (timeMs >= o.endMs) {
           final ratio = s.spun / (2 * math.pi) / requiredSpins(s);
-          final j = ratio >= 1
+          // Autoplay's cursor can't always finish a very short spinner.
+          final j = ratio >= 1 || mods.autoplay
               ? Judgment.perfect
               : ratio >= 0.75
                   ? Judgment.great
@@ -315,15 +338,13 @@ class CirclesSession extends GameSession {
           onEvent?.call(hit ? SessionEvent.repeat : SessionEvent.tickMiss, s.ballAt(at));
         }
         if (s.head != null) {
-          final followed = _followed(s.ballAt(timeMs));
-          s.following = followed;
-          final step = math.min(dt, timeMs - o.timeMs);
-          s.trackedMs += step;
-          if (followed) s.followedMs += step;
+          _trackBall(s, previous, timeMs);
+          s.following = _followed(s.ballAt(timeMs));
         }
         if (timeMs >= o.endMs && s.head != null) {
-          final total = math.max(1.0, s.trackedMs);
-          final f = s.followedMs / total;
+          // Hit so late that the ball had already stopped: what counts is a
+          // finger on the end of the slider now.
+          final f = s.trackChecks == 0 ? (s.following ? 1.0 : 0.0) : s.followedChecks / s.trackChecks;
           final j = f >= 0.9
               ? Judgment.perfect
               : f >= 0.7

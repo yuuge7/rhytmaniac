@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import '../rating/performance.dart';
+import '../util/sane.dart';
 import 'difficulty.dart';
 
 enum Judgment {
@@ -218,7 +219,7 @@ class Mods {
     if (j == null) return const Mods();
     bool b(String k) => j[k] as bool? ?? false;
     return Mods(
-      rate: (j['rate'] as num?)?.toDouble() ?? 1.0,
+      rate: finiteOr(j['rate'], 1.0, min: 0.5, max: 2.0),
       noFail: b('noFail'),
       hidden: b('hidden'),
       mirror: b('mirror'),
@@ -389,26 +390,26 @@ class ScoreRecord {
       beatmapId: j['beatmapId'] as String? ?? '',
       beatmapName: j['beatmapName'] as String? ?? '',
       mode: GameMode.values.asNameMap()[j['mode']] ?? GameMode.tiles,
-      stars: (j['stars'] as num?)?.toDouble() ?? 0,
-      score: (j['score'] as num?)?.toInt() ?? 0,
-      accuracy: (j['accuracy'] as num?)?.toDouble() ?? 0,
-      maxCombo: (j['maxCombo'] as num?)?.toInt() ?? 0,
-      counts: {for (final jd in Judgment.values) jd: (js[jd.name] as num?)?.toInt() ?? 0},
+      stars: finiteOr(j['stars'], 0, min: 0, max: 1000),
+      score: intOr(j['score'], 0, min: 0, max: 0x1FFFFFFFFFFFFF),
+      accuracy: finiteOr(j['accuracy'], 0, min: 0, max: 1),
+      maxCombo: intOr(j['maxCombo'], 0, min: 0),
+      counts: {for (final jd in Judgment.values) jd: intOr(js[jd.name], 0, min: 0)},
       mods: Mods.fromJson((j['mods'] as Map?)?.cast<String, dynamic>()),
       grade: Grade.values.asNameMap()[j['grade']] ?? Grade.d,
       failed: j['failed'] as bool? ?? false,
       timestamp: DateTime.tryParse(j['timestamp'] as String? ?? '')?.toLocal() ?? DateTime.now(),
-      durationMs: (j['durationMs'] as num?)?.toDouble() ?? 0,
-      meanErrorMs: (j['meanErrorMs'] as num?)?.toDouble() ?? 0,
-      unstableRate: (j['unstableRate'] as num?)?.toDouble() ?? 0,
+      durationMs: finiteOr(j['durationMs'], 0, min: 0, max: maxSongMs),
+      meanErrorMs: finiteOr(j['meanErrorMs'], 0, min: -10000, max: 10000),
+      unstableRate: finiteOr(j['unstableRate'], 0, min: 0, max: 100000),
       songTitle: j['songTitle'] as String? ?? '',
       songArtist: j['songArtist'] as String? ?? '',
       practice: j['practice'] as bool? ?? false,
       hasReplay: j['hasReplay'] as bool? ?? false,
-      pp: (j['pp'] as num?)?.toDouble(),
+      pp: finiteOrNull(j['pp'], min: 0, max: 1e6),
       mapMaxCombo: (j['mapMaxCombo'] as num?)?.toInt(),
       objectCount: (j['objectCount'] as num?)?.toInt(),
-      strictness: (j['strictness'] as num?)?.toDouble(),
+      strictness: finiteOrNull(j['strictness'], min: -10, max: 20),
       lanes: (j['lanes'] as num?)?.toInt(),
       origin: j['origin'] as String?,
     );

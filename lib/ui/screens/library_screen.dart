@@ -6,7 +6,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/models/difficulty.dart';
 import '../../core/models/song.dart';
 import '../../data/import_service.dart';
-import '../../platform/native_bridge.dart';
 import '../../state/providers.dart';
 import '../import_flow.dart';
 import '../theme.dart';
@@ -51,7 +50,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
   bool get _filtering => _stars != const RangeValues(0, _maxStars) || _minutes != const RangeValues(0, _maxMinutes);
 
   Future<void> _import() async {
-    final file = await NativeBridge.instance.pickFile(importMimeTypes);
+    final file = await pickFileOrTell(context, importMimeTypes);
     if (file != null && mounted) await importSongFile(context, ref, file);
   }
 
@@ -99,12 +98,12 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
 
   Future<void> _importOsz() async {
     // .osz has no registered type on most phones, so show every file.
-    final file = await NativeBridge.instance.pickFile(const ['*/*']);
+    final file = await pickFileOrTell(context, const ['*/*']);
     if (file != null && mounted) await importOszFile(context, ref, file);
   }
 
   Future<void> _importPack() async {
-    final file = await NativeBridge.instance.pickFile(const ['application/zip', 'application/octet-stream']);
+    final file = await pickFileOrTell(context, const ['application/zip', 'application/octet-stream']);
     if (file != null && mounted) await importPackFile(context, ref, file);
   }
 

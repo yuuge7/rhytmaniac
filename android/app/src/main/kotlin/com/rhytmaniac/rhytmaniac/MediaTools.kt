@@ -19,6 +19,16 @@ import kotlin.math.roundToLong
 object MediaTools {
 
     /**
+     * Longest audio accepted. The analysis holds all of it in memory; much
+     * more than this and Android kills the app halfway.
+     */
+    private const val MAX_MINUTES = 90
+    const val TOO_LONG = "This file is longer than $MAX_MINUTES minutes"
+
+    /** Longest side of a saved cover, in pixels. */
+    private const val COVER_SIDE = 720
+
+    /**
      * Decodes the first audio track of [path] (MP4, M4A, MP3, WAV, OGG, FLAC...)
      * to mono signed 16-bit little-endian PCM at [targetRate], written to [dest].
      *
@@ -27,41 +37,61 @@ object MediaTools {
      */
     fun decodeToMonoPcm16(path: String, dest: String, targetRate: Int, progress: (Double) -> Unit): Map<String, Any> {
         val extractor = MediaExtractor()
-        extractor.setDataSource(path)
-        var track = -1
-        var format: MediaFormat? = null
-        for (i in 0 until extractor.trackCount) {
-            val f = extractor.getTrackFormat(i)
-            if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
-                track = i
-                format = f
-                break
+        try {
+            extractor.setDataSource(path)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (!mime.startsWith("audio/")) continue
+                extractor.selectTrack(i)
+                val codec = MediaCodec.createDecoderByType(mime)
+                try {
+                    codec.configure(format, null, null, 0)
+                    codec.start()
+                    return decodeTrack(extractor, codec, format, mime, dest, targetRate, progress)
+                } finally {
+                    // Releasing works from any state, also after an error.
+                    codec.release()
+                }
             }
-        }
-        if (track < 0 || format == null) {
-            extractor.release()
             throw IllegalArgumentException("This file has no audio track")
+        } finally {
+            extractor.release()
         }
-        extractor.selectTrack(track)
-        val mime = format.getString(MediaFormat.KEY_MIME)!!
+    }
+
+    private fun checkedRate(rate: Int): Int {
+        require(rate in 1..768_000) { "Unusable sample rate: $rate" }
+        return rate
+    }
+
+    private fun decodeTrack(
+        extractor: MediaExtractor,
+        codec: MediaCodec,
+        format: MediaFormat,
+        mime: String,
+        dest: String,
+        targetRate: Int,
+        progress: (Double) -> Unit,
+    ): Map<String, Any> {
         val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) else 0L
-        var srcRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        if (durationUs > MAX_MINUTES * 60_000_000L) throw IllegalArgumentException(TOO_LONG)
+        var srcRate = checkedRate(format.getInteger(MediaFormat.KEY_SAMPLE_RATE))
         var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
         var encoding = AudioFormat.ENCODING_PCM_16BIT
+        // Uncompressed audio passes through the decoder as it is.
+        if (mime == MediaFormat.MIMETYPE_AUDIO_RAW && format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+            encoding = format.getInteger(MediaFormat.KEY_PCM_ENCODING)
+        }
 
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(format, null, null, 0)
-        codec.start()
-
-        val out = BufferedOutputStream(FileOutputStream(dest), 1 shl 16)
-        val writer = Pcm16Writer(out)
-        var resampler = StreamResampler(srcRate, targetRate) { writer.write(it) }
-        var consumedFrames = 0L
-        val info = MediaCodec.BufferInfo()
-        var inputDone = false
-        var outputDone = false
-        var lastReported = -1.0
-        try {
+        BufferedOutputStream(FileOutputStream(dest), 1 shl 16).use { out ->
+            val writer = Pcm16Writer(out, MAX_MINUTES * 60L * targetRate)
+            var resampler = StreamResampler(srcRate, targetRate) { writer.write(it) }
+            var consumedFrames = 0L
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var lastReported = -1.0
             while (!outputDone) {
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10_000)
@@ -80,13 +110,14 @@ object MediaTools {
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000)
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     val f = codec.outputFormat
-                    val newRate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    val newRate = checkedRate(f.getInteger(MediaFormat.KEY_SAMPLE_RATE))
                     channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                     if (f.containsKey(MediaFormat.KEY_PCM_ENCODING)) encoding = f.getInteger(MediaFormat.KEY_PCM_ENCODING)
                     if (newRate != srcRate) {
+                        // The same moment, counted in frames of the new rate.
+                        consumedFrames = consumedFrames * newRate / srcRate
                         srcRate = newRate
                         resampler = StreamResampler(srcRate, targetRate) { writer.write(it) }
-                        consumedFrames = 0
                     }
                 } else if (outIdx >= 0) {
                     val buf = codec.getOutputBuffer(outIdx)!!
@@ -119,42 +150,53 @@ object MediaTools {
                     }
                 }
             }
-        } finally {
             writer.flush()
-            out.close()
-            codec.stop()
-            codec.release()
-            extractor.release()
+            progress(1.0)
+            return mapOf(
+                "sampleRate" to targetRate,
+                "samples" to writer.count,
+                "durationMs" to writer.count * 1000.0 / targetRate,
+                "sourceRate" to srcRate,
+                "channels" to channels,
+            )
         }
-        progress(1.0)
-        return mapOf(
-            "sampleRate" to targetRate,
-            "samples" to writer.count,
-            "durationMs" to writer.count * 1000.0 / targetRate,
-            "sourceRate" to srcRate,
-            "channels" to channels,
-        )
     }
 
+    // AudioFormat has names for these from Android 12 on.
+    private const val ENCODING_PCM_24BIT_PACKED = 21
+    private const val ENCODING_PCM_32BIT = 22
+
+    /** Averages the channels of interleaved samples into -1..1. */
     private fun toMono(buf: ByteBuffer, channels: Int, encoding: Int): FloatArray {
         val ch = max(1, channels)
-        return if (encoding == AudioFormat.ENCODING_PCM_FLOAT) {
-            val fb = buf.asFloatBuffer()
-            val frames = fb.remaining() / ch
-            FloatArray(frames) { f ->
-                var s = 0f
-                for (c in 0 until ch) s += fb.get(f * ch + c)
-                s / ch
-            }
-        } else {
-            val sb = buf.asShortBuffer()
-            val frames = sb.remaining() / ch
-            FloatArray(frames) { f ->
-                var s = 0f
-                for (c in 0 until ch) s += sb.get(f * ch + c) / 32768f
-                s / ch
-            }
+        fun mix(samples: Int, at: (Int) -> Float) = FloatArray(samples / ch) { f ->
+            var s = 0f
+            for (c in 0 until ch) s += at(f * ch + c)
+            s / ch
         }
+        return when (encoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> buf.asFloatBuffer().let { b -> mix(b.remaining()) { b.get(it) } }
+            AudioFormat.ENCODING_PCM_8BIT -> mix(buf.remaining()) { ((buf.get(it).toInt() and 0xFF) - 128) / 128f }
+            ENCODING_PCM_24BIT_PACKED -> mix(buf.remaining() / 3) {
+                val i = it * 3
+                // The top byte carries the sign.
+                val v = (buf.get(i + 2).toInt() shl 16) or
+                    ((buf.get(i + 1).toInt() and 0xFF) shl 8) or
+                    (buf.get(i).toInt() and 0xFF)
+                v / 8388608f
+            }
+            ENCODING_PCM_32BIT -> buf.asIntBuffer().let { b -> mix(b.remaining()) { b.get(it) / 2147483648f } }
+            else -> buf.asShortBuffer().let { b -> mix(b.remaining()) { b.get(it) / 32768f } }
+        }
+    }
+
+    /** Embedded art at about the size it's kept in; originals can be huge. */
+    private fun decodeCover(art: ByteArray): Bitmap? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(art, 0, art.size, options)
+        var sample = 1
+        while (max(options.outWidth, options.outHeight) / (sample * 2) >= COVER_SIDE) sample *= 2
+        return BitmapFactory.decodeByteArray(art, 0, art.size, BitmapFactory.Options().apply { inSampleSize = sample })
     }
 
     /** Title, artist, duration, video flag, and a cover image if one exists. */
@@ -169,14 +211,14 @@ object MediaTools {
             val hasVideo = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
             var cover: Bitmap? = null
             val art = r.embeddedPicture
-            if (art != null) cover = BitmapFactory.decodeByteArray(art, 0, art.size)
+            if (art != null) cover = decodeCover(art)
             if (cover == null && hasVideo) {
                 val at = (duration * 1000L * 0.3).toLong()
                 cover = r.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             }
             var coverSaved = false
             if (cover != null) {
-                val scaled = scaleDown(cover, 720)
+                val scaled = scaleDown(cover, COVER_SIDE)
                 File(coverPath).parentFile?.mkdirs()
                 FileOutputStream(coverPath).use { scaled.compress(Bitmap.CompressFormat.JPEG, 86, it) }
                 coverSaved = true
@@ -231,12 +273,14 @@ class StreamResampler(srcRate: Int, dstRate: Int, private val sink: (Float) -> U
     }
 }
 
-class Pcm16Writer(private val out: BufferedOutputStream) {
+class Pcm16Writer(private val out: BufferedOutputStream, private val maxSamples: Long) {
     private val buffer = ByteBuffer.allocate(16384).order(ByteOrder.LITTLE_ENDIAN)
     var count = 0L
         private set
 
     fun write(sample: Float) {
+        // Broken timestamps can ask for hours of silence.
+        require(count < maxSamples) { MediaTools.TOO_LONG }
         val v = (sample.coerceIn(-1f, 1f) * 32767f).roundToInt().toShort()
         buffer.putShort(v)
         count++

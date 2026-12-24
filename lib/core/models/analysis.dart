@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import '../util/sane.dart';
 import 'timing.dart';
 
 /// A detected note onset.
@@ -224,28 +225,30 @@ class SongAnalysis {
     final e = j['energy'] as Map<String, dynamic>;
     final w = j['waveform'] as Map<String, dynamic>;
     List<double> nums(dynamic l) =>
-        (l as List? ?? const []).map((v) => (v as num).toDouble()).toList();
+        (l as List? ?? const []).map((v) => finiteOr(v, 0, min: 0, max: 1)).toList();
     return SongAnalysis(
       formatVersion: version,
       sampleRate: j['sampleRate'] as int,
       hopSize: j['hopSize'] as int,
-      durationMs: (j['durationMs'] as num).toDouble(),
-      bpm: (j['bpm'] as num).toDouble(),
-      beatOffsetMs: (j['beatOffsetMs'] as num).toDouble(),
+      durationMs: finiteOr(j['durationMs'], 0, min: 0, max: maxSongMs),
+      bpm: finiteOr(j['bpm'], 120, min: 60000 / TimingPoint.maxBeatLengthMs, max: 60000 / TimingPoint.minBeatLengthMs),
+      beatOffsetMs: finiteOr(j['beatOffsetMs'], 0, min: -maxSongMs, max: maxSongMs),
       tempoConfidence: (j['tempoConfidence'] as num?)?.toDouble() ?? 0,
       barOffsetBeats: j['barOffsetBeats'] as int? ?? 0,
       onsets: (j['onsets'] as List)
           .map((o) => Onset.fromJson(o as Map<String, dynamic>))
+          .where((o) => songTimeOrNull(o.timeMs) != null)
           .toList(),
-      energyResolutionMs: (e['resolutionMs'] as num).toDouble(),
+      energyResolutionMs: finiteOr(e['resolutionMs'], 100, min: 1, max: 60000),
       energy: nums(e['total']),
       energyLow: nums(e['low']),
       energyMid: nums(e['mid']),
       energyHigh: nums(e['high']),
       sustains: (j['sustains'] as List)
           .map((s) => SustainRegion.fromJson(s as Map<String, dynamic>))
+          .where((s) => songTimeOrNull(s.startMs) != null && songTimeOrNull(s.endMs) != null)
           .toList(),
-      waveformResolutionMs: (w['resolutionMs'] as num).toDouble(),
+      waveformResolutionMs: finiteOr(w['resolutionMs'], 20, min: 1, max: 60000),
       waveform: nums(w['peaks']),
       timingPoints: (j['timingPoints'] as List? ?? const [])
           .map((t) => TimingPoint.fromJson((t as Map).cast<String, dynamic>()))

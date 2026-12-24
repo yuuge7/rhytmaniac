@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../core/generator/beatmap_generator.dart';
@@ -104,11 +106,16 @@ class EditorState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Replaces the map, recording the previous state for undo.
-  void apply(Beatmap next) {
+  /// Records the current state as the next undo step.
+  void _snapshot() {
     _undo.add(_map);
     if (_undo.length > 200) _undo.removeAt(0);
     _redo.clear();
+  }
+
+  /// Replaces the map, recording the previous state for undo.
+  void apply(Beatmap next) {
+    _snapshot();
     _map = next;
     dirty = true;
     notifyListeners();
@@ -130,10 +137,24 @@ class EditorState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void markSaved(Beatmap saved) {
-    _map = saved;
+  /// Notes that [edited] (this editor's map at some moment) is stored as
+  /// [saved]. Edits made while it was being written stay, unsaved.
+  void markSaved(Beatmap saved, {required Beatmap edited}) {
+    // Undo changes the notes, not which difficulty is being edited: every
+    // step belongs to the saved one from here on.
+    Beatmap named(Beatmap m) => m.copyWith(id: saved.id, name: saved.name, edited: true, metadata: saved.metadata);
+    for (final steps in [_undo, _redo]) {
+      for (var i = 0; i < steps.length; i++) {
+        steps[i] = named(steps[i]);
+      }
+    }
+    if (identical(_map, edited)) {
+      _map = saved;
+      dirty = false;
+    } else {
+      _map = named(_map);
+    }
     savedId = saved.id;
-    dirty = false;
     notifyListeners();
   }
 
@@ -203,7 +224,9 @@ class EditorState extends ChangeNotifier {
     final obj = CircleObject(type: CircleObjectType.circle, timeMs: t, x: p.x, y: p.y, comboIndex: _comboFor(t));
     final list = [..._map.circleObjects];
     if (existing >= 0) {
-      list[existing] = list[existing].copyWith(x: p.x, y: p.y);
+      final o = list[existing];
+      if (o.isSpinner) return; // always in the middle
+      list[existing] = o.translated(p.x - o.x, p.y - o.y);
     } else {
       list.add(obj);
     }
@@ -214,7 +237,8 @@ class EditorState extends ChangeNotifier {
   void addSlider(Point2 from, Point2 to) {
     final t = snap(timeMs);
     final beat = grid.beatLengthAt(t);
-    final end = t + beat * sliderBeats;
+    final end = math.min(t + beat * sliderBeats, analysis.durationMs);
+    if (end - t < 50) return;
     final mid = Point2((from.x + to.x) / 2, (from.y + to.y) / 2);
     final list = _map.circleObjects.where((o) => o.endMs < t - 1 || o.timeMs > end + 1).toList()
       ..add(CircleObject(
@@ -244,10 +268,7 @@ class EditorState extends ChangeNotifier {
   }
 
   /// Starts a drag gesture: snapshot once so the whole drag is one undo step.
-  void beginGesture() {
-    _undo.add(_map);
-    _redo.clear();
-  }
+  void beginGesture() => _snapshot();
 
   void removeCircle(int index) {
     final list = [..._map.circleObjects]..removeAt(index);

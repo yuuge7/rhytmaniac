@@ -1,6 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
 
-import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -13,6 +13,7 @@ import '../core/util/ids.dart';
 import '../platform/native_bridge.dart';
 import 'analysis_worker.dart';
 import 'library_repository.dart';
+import 'storage.dart';
 
 enum ImportStage {
   copying('Copying file'),
@@ -93,17 +94,39 @@ class ImportService {
     final id = newId();
     final ext = p.extension(picked.name).toLowerCase();
     final sourceName = 'source${ext.isEmpty ? '.mp4' : ext}';
-    final dir = Directory(repo.paths.songDir(id));
     final fallbackTitle = p.basenameWithoutExtension(picked.name);
     try {
-      await dir.create(recursive: true);
+      await repo.beginImport(id);
       onProgress(ImportProgress(ImportStage.copying, 0.02, title: fallbackTitle));
       final dest = repo.paths.sourceFile(id, sourceName);
       await _bridge.copyUri(picked.uri, dest);
       return await _process(id, dest, sourceName, fallbackTitle, onProgress);
     } catch (e) {
-      if (await dir.exists()) await dir.delete(recursive: true);
+      await _discard(id);
       rethrow;
+    }
+  }
+
+  /// Removes a failed import, index entries included. Never hides the error
+  /// that caused it.
+  Future<void> _discard(String id) async {
+    try {
+      await repo.deleteSong(id);
+    } catch (_) {
+      // The import marker is still there; the next start clears it.
+    }
+  }
+
+  /// Audio (by content hash) being imported right now, so that opening a file
+  /// twice doesn't bring the song in twice.
+  final _inProgress = <String>{};
+
+  Future<T> _exclusive<T>(String hash, Future<T> Function() work) async {
+    if (!_inProgress.add(hash)) throw const FormatException('This song is already being imported.');
+    try {
+      return await work();
+    } finally {
+      _inProgress.remove(hash);
     }
   }
 
@@ -119,7 +142,26 @@ class ImportService {
     double? previewMs,
     String? hash,
   }) async {
-    hash ??= await contentHash(File(sourcePath));
+    final contentId = hash ?? await contentHash(File(sourcePath));
+    return _exclusive(
+      contentId,
+      () => _processOnce(id, sourcePath, sourceName, fallbackTitle, onProgress,
+          title: title, artist: artist, cover: cover, previewMs: previewMs, hash: contentId),
+    );
+  }
+
+  Future<Song> _processOnce(
+    String id,
+    String sourcePath,
+    String sourceName,
+    String fallbackTitle,
+    void Function(ImportProgress) onProgress, {
+    required String? title,
+    required String? artist,
+    required String? cover,
+    required double? previewMs,
+    required String hash,
+  }) async {
     final dup = await repo.songByHash(hash);
     if (dup != null) throw DuplicateSongException(dup);
     final titleOverride = title, artistOverride = artist;
@@ -194,7 +236,7 @@ class ImportService {
       await Directory(repo.paths.tmpDir).create(recursive: true);
       await _bridge.copyUri(picked.uri, zipPath);
       try {
-        await extractFileToDisk(zipPath, dir.path);
+        await unzipUntrusted(zipPath, dir.path);
       } catch (_) {
         throw const FormatException('This file is not an osu! beatmap set (.osz).');
       }
@@ -225,7 +267,8 @@ class ImportService {
     final parsed = <OsuBeatmap>[];
     for (final f in files.where((f) => f.path.toLowerCase().endsWith('.osu'))) {
       try {
-        parsed.add(parseOsu(await f.readAsString()));
+        // Old maps aren't always UTF-8; a few odd letters beat a lost map.
+        parsed.add(parseOsu(utf8.decode(await f.readAsBytes(), allowMalformed: true)));
       } catch (_) {
         // A broken difficulty file doesn't stop the others.
       }
@@ -249,9 +292,8 @@ class ImportService {
     final existing = song != null;
     if (song == null) {
       final id = newId();
-      final songDir = Directory(repo.paths.songDir(id));
       try {
-        await songDir.create(recursive: true);
+        await repo.beginImport(id);
         final ext = p.extension(audio.path).toLowerCase();
         final sourceName = 'source${ext.isEmpty ? '.mp3' : ext}';
         final dest = repo.paths.sourceFile(id, sourceName);
@@ -278,7 +320,7 @@ class ImportService {
           hash: hash,
         );
       } catch (e) {
-        if (await songDir.exists()) await songDir.delete(recursive: true);
+        await _discard(id);
         rethrow;
       }
     }
@@ -348,7 +390,7 @@ class ImportService {
       isDemo: isDemo,
       previewMs: previewMs,
     );
-    await repo.putSong(song);
+    await repo.finishImport(song);
     onProgress(ImportProgress(ImportStage.done, 1, title: title, songId: id));
     return song;
   }
@@ -357,8 +399,7 @@ class ImportService {
   Future<Song> installDemo(void Function(ImportProgress) onProgress) async {
     const title = 'Ember Drift';
     final id = newId();
-    final dir = Directory(repo.paths.songDir(id));
-    await dir.create(recursive: true);
+    await repo.beginImport(id);
     try {
       onProgress(const ImportProgress(ImportStage.copying, 0.05, title: title));
       final data = await rootBundle.load('assets/audio/ember_drift.wav');
@@ -367,37 +408,39 @@ class ImportService {
       final hash = await contentHash(File(dest));
       final existing = await repo.songByHash(hash);
       if (existing != null) {
-        await dir.delete(recursive: true);
+        await _discard(id);
         onProgress(ImportProgress(ImportStage.done, 1, title: title, songId: existing.id));
         return existing;
       }
-      final settings = await repo.settings();
-      final result = await runAnalysisJob(
-        AnalysisJob(
-          audioPath: dest,
-          isWav: true,
-          songId: id,
+      return await _exclusive(hash, () async {
+        final settings = await repo.settings();
+        final result = await runAnalysisJob(
+          AnalysisJob(
+            audioPath: dest,
+            isWav: true,
+            songId: id,
+            title: title,
+            artist: 'Rhytmaniac',
+            lanes: settings.defaultLanes,
+            seed: 20261016,
+          ),
+          onProgress: (v) => onProgress(ImportProgress(ImportStage.analyzing, 0.1 + v * 0.85, title: title)),
+        );
+        return await _save(
+          id: id,
           title: title,
           artist: 'Rhytmaniac',
-          lanes: settings.defaultLanes,
-          seed: 20261016,
-        ),
-        onProgress: (v) => onProgress(ImportProgress(ImportStage.analyzing, 0.1 + v * 0.85, title: title)),
-      );
-      return await _save(
-        id: id,
-        title: title,
-        artist: 'Rhytmaniac',
-        sourceName: 'source.wav',
-        hash: hash,
-        hasVideo: false,
-        cover: null,
-        result: result,
-        onProgress: onProgress,
-        isDemo: true,
-      );
+          sourceName: 'source.wav',
+          hash: hash,
+          hasVideo: false,
+          cover: null,
+          result: result,
+          onProgress: onProgress,
+          isDemo: true,
+        );
+      });
     } catch (e) {
-      if (await dir.exists()) await dir.delete(recursive: true);
+      await _discard(id);
       rethrow;
     }
   }
@@ -406,18 +449,46 @@ class ImportService {
   Future<void> reanalyze(Song song, void Function(ImportProgress) onProgress) async {
     final source = repo.paths.sourceFile(song.id, song.sourceFile);
     final isWav = song.sourceFile.toLowerCase().endsWith('.wav') && song.isDemo;
-    var audioPath = source;
+    // In the scratch folder, under its own name: two runs on one song don't
+    // write over each other, and one that dies leaves nothing for good.
+    final pcm = File(p.join(repo.paths.tmpDir, 'pcm_${newId()}.raw'));
+    final AnalysisJobResult result;
+    try {
+      result = await _reanalyzed(song, source, isWav, pcm.path, onProgress);
+    } finally {
+      try {
+        await pcm.delete();
+      } on FileSystemException {
+        // Never written, or cleared at the next start.
+      }
+    }
+    // The song may have been played, renamed or deleted in the meantime.
+    final current = await repo.song(song.id);
+    if (current == null) throw const FormatException('This song was deleted.');
+    await repo.saveAnalysis(song.id, result.analysis);
+    await repo.putSong(current.copyWith(bpm: result.analysis.bpm, fingerprint: result.analysis.fingerprint(64)));
+    onProgress(ImportProgress(ImportStage.done, 1, title: song.title, songId: song.id));
+  }
+
+  Future<AnalysisJobResult> _reanalyzed(
+    Song song,
+    String source,
+    bool isWav,
+    String pcmPath,
+    void Function(ImportProgress) onProgress,
+  ) async {
     if (!isWav) {
-      audioPath = p.join(repo.paths.songDir(song.id), 'pcm.raw');
-      await _bridge.decodeAudio(
+      await Directory(repo.paths.tmpDir).create(recursive: true);
+      final decoded = await _bridge.decodeAudio(
         source,
-        audioPath,
+        pcmPath,
         onProgress: (v) => onProgress(ImportProgress(ImportStage.decoding, v * 0.4, title: song.title)),
       );
+      if (decoded.samples < 22050) throw Exception('The audio track is too short to map');
     }
-    final result = await runAnalysisJob(
+    return runAnalysisJob(
       AnalysisJob(
-        audioPath: audioPath,
+        audioPath: isWav ? source : pcmPath,
         isWav: isWav,
         songId: song.id,
         title: song.title,
@@ -428,14 +499,6 @@ class ImportService {
       ),
       onProgress: (v) => onProgress(ImportProgress(ImportStage.analyzing, 0.4 + v * 0.6, title: song.title)),
     );
-    if (!isWav) {
-      try {
-        await File(audioPath).delete();
-      } catch (_) {}
-    }
-    await repo.saveAnalysis(song.id, result.analysis);
-    await repo.putSong(song.copyWith(bpm: result.analysis.bpm, fingerprint: result.analysis.fingerprint(64)));
-    onProgress(ImportProgress(ImportStage.done, 1, title: song.title, songId: song.id));
   }
 
   static String _prettify(String name) {

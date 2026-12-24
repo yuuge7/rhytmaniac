@@ -136,8 +136,9 @@ builds playable maps from about 1★ to 5★+, for two game modes.
    `arm64-v8a` build for most phones from 2017 onward.
 3. Open the file and allow installs from your browser or file manager when asked.
 
-New releases install over old ones and keep your library and scores. Requires
-Android 7.0 or newer.
+New releases install over old ones and keep your library and scores. Stay with
+the kind of APK you started with: Android refuses to go from an `arm64-v8a` build
+to the full one. Requires Android 7.0 or newer.
 
 ## How it works
 

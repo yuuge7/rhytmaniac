@@ -30,7 +30,8 @@ class _PracticeSheetState extends State<PracticeSheet> {
   late RangeValues _range;
   double _rate = 0.75;
 
-  double get _duration => widget.song.durationMs;
+  // The slider needs a length; a broken pack may not have one.
+  double get _duration => math.max(1, widget.song.durationMs);
 
   @override
   void initState() {
@@ -86,7 +87,9 @@ class _PracticeSheetState extends State<PracticeSheet> {
               },
               onChangeEnd: (v) => setState(() {
                 final s = _snap(v.start), e = _snap(v.end);
-                _range = RangeValues(s, e - s >= 2000 ? e : math.min(d, s + 2000));
+                // Near the end there is no room after the start; take it before.
+                final from = math.max(0.0, math.min(s, d - 2000));
+                _range = RangeValues(from, e - from >= 2000 ? e : math.min(d, from + 2000));
               }),
             ),
             Row(children: [

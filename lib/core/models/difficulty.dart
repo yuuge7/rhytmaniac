@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import '../util/sane.dart';
+
 enum GameMode {
   tiles('Tiles'),
   circles('Circles');
@@ -163,29 +165,29 @@ class DifficultyParams {
 
   factory DifficultyParams.fromJson(Map<String, dynamic> j) {
     final base = DifficultyParams.preset(GameMode.tiles, DifficultyPreset.normal);
-    double d(String k, double fallback) => (j[k] as num?)?.toDouble() ?? fallback;
+    double d(String k, double fallback, double min, double max) => finiteOr(j[k], fallback, min: min, max: max);
     final preset = DifficultyPreset.values.asNameMap()[j['preset']] ?? DifficultyPreset.custom;
     // Maps saved before hpDrain existed get their preset's value.
     final presetLevel = DifficultyPreset.ladder.indexOf(preset);
     final defaultHp = presetLevel < 0 ? base.hpDrain : DifficultyParams.level(GameMode.tiles, presetLevel.toDouble()).hpDrain;
     return DifficultyParams(
       preset: preset,
-      strengthThreshold: d('strengthThreshold', base.strengthThreshold),
-      minGapMs: d('minGapMs', base.minGapMs),
-      snapDivisor: (j['snapDivisor'] as num?)?.toInt() ?? base.snapDivisor,
-      hitWindow: d('hitWindow', base.hitWindow),
-      approachMs: d('approachMs', base.approachMs),
-      scrollSpeed: d('scrollSpeed', base.scrollSpeed),
-      circleSize: d('circleSize', base.circleSize),
-      lanes: (j['lanes'] as num?)?.toInt() ?? base.lanes,
-      spacing: d('spacing', base.spacing),
-      chordAllowance: d('chordAllowance', base.chordAllowance),
-      jackAllowance: d('jackAllowance', base.jackAllowance),
-      holdFrequency: d('holdFrequency', base.holdFrequency),
-      playbackRate: d('playbackRate', 1.0),
+      strengthThreshold: d('strengthThreshold', base.strengthThreshold, 0, 1),
+      minGapMs: d('minGapMs', base.minGapMs, 20, 10000),
+      snapDivisor: intOr(j['snapDivisor'], base.snapDivisor, min: 1, max: 4),
+      hitWindow: d('hitWindow', base.hitWindow, -2, 12),
+      approachMs: d('approachMs', base.approachMs, 100, 10000),
+      scrollSpeed: d('scrollSpeed', base.scrollSpeed, 0.1, 20),
+      circleSize: d('circleSize', base.circleSize, -10, 18),
+      lanes: intOr(j['lanes'], base.lanes, min: 1, max: 10),
+      spacing: d('spacing', base.spacing, 0, 10),
+      chordAllowance: d('chordAllowance', base.chordAllowance, 0, 1),
+      jackAllowance: d('jackAllowance', base.jackAllowance, 0, 1),
+      holdFrequency: d('holdFrequency', base.holdFrequency, 0, 1),
+      playbackRate: d('playbackRate', 1.0, 0.5, 2.0),
       spinners: j['spinners'] as bool? ?? true,
-      maxNotesPerSecond: d('maxNotesPerSecond', 99),
-      hpDrain: d('hpDrain', defaultHp),
+      maxNotesPerSecond: d('maxNotesPerSecond', 99, 0.1, 99),
+      hpDrain: d('hpDrain', defaultHp, 0, 10),
     );
   }
 

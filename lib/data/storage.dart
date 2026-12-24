@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
+import 'package:archive/archive_io.dart';
 import 'package:path/path.dart' as p;
 import 'package:sembast/sembast_io.dart';
 
@@ -13,6 +15,7 @@ import 'package:sembast/sembast_io.dart';
 ///         cover.jpg                embedded art or a video frame
 ///         analysis.json
 ///         maps/<beatmapId>.json
+///         .importing             only while the song is being imported
 ///       replays/<scoreId>.json.gz  inputs of a run, for watching it again
 ///       tmp/                       scratch for imports and exports
 class AppPaths {
@@ -27,6 +30,7 @@ class AppPaths {
   String replayFile(String scoreId) => p.join(replaysDir, '$scoreId.json.gz');
 
   String songDir(String songId) => p.join(songsDir, songId);
+  String importMarker(String songId) => p.join(songDir(songId), '.importing');
   String analysisFile(String songId) => p.join(songDir(songId), 'analysis.json');
   String mapsDir(String songId) => p.join(songDir(songId), 'maps');
   String mapFile(String songId, String beatmapId) => p.join(mapsDir(songId), '$beatmapId.json');
@@ -66,6 +70,15 @@ class AppDatabase {
     final db = await databaseFactoryIo.openDatabase(path);
     return AppDatabase(db);
   }
+}
+
+/// Unpacks a zip from outside into [dirPath]. The archive package keeps every
+/// entry inside the folder; the size limit stops a small file from unpacking
+/// into one that fills the phone (packs hold media stored as it is, plus JSON
+/// that shrinks perhaps twentyfold).
+Future<void> unzipUntrusted(String zipPath, String dirPath) async {
+  final limit = math.max(256 << 20, await File(zipPath).length() * 30);
+  await extractFileToDisk(zipPath, dirPath, maxSize: limit);
 }
 
 Future<void> writeJsonFile(String path, Map<String, dynamic> json) async {

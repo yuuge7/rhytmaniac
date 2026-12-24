@@ -163,13 +163,16 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
         return;
       }
       _lease = lease;
-      await _player.setSpeed(mods.rate, pitch: mods.pitch);
-      await _player.setVolume(_settings.musicVolume);
       _sampleSub = _player.samples.listen(_onSample);
       _eventSub = _player.events.listen(_onMusicEvent);
       if (_settings.hitSounds) {
         try {
-          _sfx = await HitSounds.load(volume: _settings.hitSoundVolume);
+          final sfx = await HitSounds.load(volume: _settings.hitSoundVolume);
+          if (!mounted) {
+            sfx.dispose();
+            return;
+          }
+          _sfx = sfx;
         } catch (_) {}
       }
       // Beat grid and kiai for the playfield pulse.
@@ -187,12 +190,16 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
       if (!mounted) return;
       await _startRun();
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _phase = _Phase.error;
-        _error = 'Could not load this song: $e';
-      });
+      _loadFailed(e);
     }
+  }
+
+  void _loadFailed(Object e) {
+    if (!mounted) return;
+    setState(() {
+      _phase = _Phase.error;
+      _error = 'Could not load this song: $e';
+    });
   }
 
   Beatmap _rangeMap(double from, double to) {
@@ -229,12 +236,23 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
         : (ReplayDriver(replay.frames, s)..onPointer = (id, p, t) => _trails.add(id, p, t));
   }
 
-  double get _firstObjectMs => _session?.firstObjectMs ?? 0;
+  /// Where this run starts in the song, when it isn't the beginning.
+  double get _fromMs => req.loop?.$1 ?? req.startMs ?? 0;
+
+  /// A practice range or test play can have no objects at all; the run then
+  /// has nothing before [_fromMs] to wait for, and nothing after it to play.
+  bool get _empty => _session == null || _session!.processor.totalJudgments == 0;
+  double get _firstObjectMs => _empty ? _fromMs : _session!.firstObjectMs;
+  double get _lastObjectMs => _empty ? _fromMs : _session!.endTimeMs;
+
+  /// Counts runs, so that what an earlier one left going can tell.
+  int _run = 0;
 
   Future<void> _startRun() async {
     _ticker.stop();
+    final run = ++_run;
     _buildSession();
-    final from = req.loop?.$1 ?? req.startMs ?? 0;
+    final from = _fromMs;
     final first = _firstObjectMs;
     final leadSong = 2000 * mods.rate;
     _audioStartMs = math.max(0, math.min(from, first - leadSong));
@@ -244,16 +262,42 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
     await _player.setSpeed(mods.rate, pitch: mods.pitch);
     await _player.setVolume(_settings.musicVolume);
     await _player.seek(_audioStartMs);
-    _clock = SongClock(rate: mods.rate, offsetMs: _settings.globalOffsetMs + req.song.offsetMs)..start(clockStart);
+    if (!mounted || run != _run) return;
+    // Offsets are real time (what the phone and headphones add); the clock
+    // counts song time, which passes [Mods.rate] times as fast.
+    _clock = SongClock(rate: mods.rate, offsetMs: (_settings.globalOffsetMs + req.song.offsetMs) * mods.rate)
+      ..start(clockStart);
+    _seeking = false;
     _audioStarted = false;
     _musicEnded = false;
     _hardSync = true;
     _laneHolds.fillRange(0, _laneHolds.length, 0);
     _pointerLane.clear();
-    if (!mounted) return;
     setState(() => _phase = _Phase.playing);
     _lastFrame = Duration.zero;
     _ticker.start();
+    // The app was left while the song loaded: wait for the player to return.
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (lifecycle != null && lifecycle != AppLifecycleState.resumed) _pause();
+  }
+
+  bool _seeking = false;
+
+  /// Jumps to song time [ms]. The clock jumps now: a frame drawn while the
+  /// player is still seeking would otherwise play on at the old time.
+  /// Positions reported before the player has arrived are ignored.
+  Future<void> _seekTo(double ms) async {
+    final run = _run;
+    _seeking = true;
+    _clock.seek(ms);
+    try {
+      await _player.seek(ms);
+    } finally {
+      if (run == _run) {
+        _seeking = false;
+        _hardSync = true;
+      }
+    }
   }
 
   double _uiMs = 0, _rasterMs = 0;
@@ -267,7 +311,7 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
 
   /// A fresh native position report: steer the song clock towards it.
   void _onSample(AudioSample s) {
-    if (!_audioStarted || _phase != _Phase.playing || !(_lease?.current ?? false)) return;
+    if (!_audioStarted || _seeking || _phase != _Phase.playing || !(_lease?.current ?? false)) return;
     if (s.positionMs < _audioStartMs + 20) return;
     if (_hardSync) {
       // First report after starting or resuming: lock on exactly.
@@ -313,14 +357,15 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
       _replayDriver?.advanceTo(t);
       session.advance(t - _missGraceMs(session));
       if (_timeline.isEmpty || t - _timeline.last.timeMs >= 250 * mods.rate) {
-        if (t >= session.firstObjectMs) _timeline.add(RunSample(t, session.processor.health, session.processor.accuracy));
+        if (t >= _firstObjectMs) _timeline.add(RunSample(t, session.processor.health, session.processor.accuracy));
       }
       final loop = req.loop;
       if (loop != null && t > loop.$2 + 600) {
         _restartLoop();
       } else if (session.processor.failed && !req.isPractice) {
         _fail();
-      } else if ((session.complete && t > session.endTimeMs + 1400) || (_musicEnded && t > session.endTimeMs)) {
+      } else if (session.complete && t > _lastObjectMs + (_musicEnded ? 0 : 1400)) {
+        // Even when the music is over, the last note keeps its late window.
         if (!req.isPractice) _finish();
       }
       _skipVisible.value = (_firstObjectMs - t) / mods.rate > 5000;
@@ -352,6 +397,7 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
   bool _inBreak() => _session?.breakAt(_clock.timeMs) != null;
 
   Future<void> _restartLoop() async {
+    final run = _run;
     _loops++;
     // Medals from practice show up on the profile; no pop-ups mid-song.
     ref.read(progressProvider.notifier).bump(Counters.practiceLoops);
@@ -359,9 +405,10 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
     final from = req.loop!.$1;
     final start = math.max(0.0, from - 1500 * mods.rate);
     _audioStartMs = start;
-    _hardSync = true;
-    await _player.seek(start);
-    _clock.seek(start);
+    _musicEnded = false;
+    await _seekTo(start);
+    // A range that runs to the end of the song leaves the player stopped.
+    if (mounted && run == _run && _phase == _Phase.playing && _audioStarted && !_player.playing) await _player.play();
   }
 
   void _onFeedback(HitFeedback f) {
@@ -437,6 +484,28 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
     return math.max(now - ageMicros / 1000 * mods.rate, _session?.advancedTo ?? double.negativeInfinity);
   }
 
+  /// Hands an input to the recorder and the session, both exactly as the
+  /// replay file will store it.
+  void _input(ReplayFrame raw) {
+    final s = _session;
+    final f = raw.quantized();
+    if (s == null || !_recorder.add(f)) return;
+    if (_phase == _Phase.playing) _advanceTo(f.timeMs);
+    final p = Point2(f.x, f.y);
+    switch (f.action) {
+      case ReplayAction.press:
+        if (s is TilesSession) s.press(f.lane, f.timeMs);
+      case ReplayAction.release:
+        if (s is TilesSession) s.release(f.lane, f.timeMs);
+      case ReplayAction.down:
+        if (s is CirclesSession) s.pointerDown(f.id, p, f.timeMs);
+      case ReplayAction.move:
+        if (s is CirclesSession) s.pointerMove(f.id, p, f.timeMs);
+      case ReplayAction.up:
+        if (s is CirclesSession) s.pointerUp(f.id, f.timeMs);
+    }
+  }
+
   /// Advances the session to an input's time first, so judgments don't
   /// depend on when frames happen to land (replays rely on this too).
   void _advanceTo(double t) => _session?.advance(t);
@@ -445,21 +514,19 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
     if (!_acceptsInput) return;
     final t = _eventTime(e);
     final s = _session;
-    _advanceTo(t);
     if (s is TilesSession) {
+      _advanceTo(t);
       final layout = TilesLayout(_size, s.lanes);
       final lane = s.laneFor((e.localPosition.dx - layout.field.left) / layout.laneWidth, t);
       _pointerLane[e.pointer] = lane;
       _laneHolds[lane]++;
       // Every press is judged, a second finger in a busy lane too, so every
       // press goes into the replay; the lane comes up when the last finger does.
-      _recorder.add(ReplayFrame(t, ReplayAction.press, lane));
-      s.press(lane, t);
+      _input(ReplayFrame(t, ReplayAction.press, lane));
     } else if (s is CirclesSession) {
       final p = CirclesLayout(_size).toNorm(e.localPosition);
-      _recorder.add(ReplayFrame(t, ReplayAction.down, e.pointer, p.x, p.y));
       _trails.add(e.pointer, p, t);
-      s.pointerDown(e.pointer, p, t);
+      _input(ReplayFrame(t, ReplayAction.down, e.pointer, p.x, p.y));
     }
   }
 
@@ -468,11 +535,9 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
     final s = _session;
     if (s is CirclesSession) {
       final t = _eventTime(e);
-      _advanceTo(t);
       final p = CirclesLayout(_size).toNorm(e.localPosition);
-      _recorder.add(ReplayFrame(t, ReplayAction.move, e.pointer, p.x, p.y));
       _trails.add(e.pointer, p, t);
-      s.pointerMove(e.pointer, p, t);
+      _input(ReplayFrame(t, ReplayAction.move, e.pointer, p.x, p.y));
     }
   }
 
@@ -480,18 +545,15 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
     final t = e == null ? _clock.timeMs : _eventTime(e);
     final s = _session;
     if (req.isReplay) return;
-    if (_phase == _Phase.playing) _advanceTo(t);
     if (s is TilesSession) {
       final lane = _pointerLane.remove(pointer);
       if (lane == null) return;
       _laneHolds[lane] = math.max(0, _laneHolds[lane] - 1);
       if (_laneHolds[lane] == 0) {
-        _recorder.add(ReplayFrame(t, ReplayAction.release, lane));
-        s.release(lane, t);
+        _input(ReplayFrame(t, ReplayAction.release, lane));
       }
     } else if (s is CirclesSession) {
-      _recorder.add(ReplayFrame(t, ReplayAction.up, pointer));
-      s.pointerUp(pointer, t);
+      _input(ReplayFrame(t, ReplayAction.up, pointer));
     }
   }
 
@@ -499,6 +561,7 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
 
   void _pause() {
     if (_phase != _Phase.playing && _phase != _Phase.countdown) return;
+    _resumes++;
     _clock.pause();
     if (_lease?.current ?? false) _player.pause();
     // Lift every finger: holds can't survive a pause.
@@ -509,17 +572,24 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
     if (mounted) setState(() => _phase = _Phase.paused);
   }
 
+  /// Counts countdowns: pausing during one and resuming again must not leave
+  /// two of them running.
+  int _resumes = 0;
+
   Future<void> _resume() async {
+    if (_phase != _Phase.paused) return;
+    final resume = ++_resumes;
+    bool stale() => !mounted || _phase != _Phase.countdown || resume != _resumes;
     setState(() {
       _phase = _Phase.countdown;
       _countdown = 3;
     });
     for (var i = 3; i > 0; i--) {
-      if (!mounted || _phase != _Phase.countdown) return;
+      if (stale()) return;
       setState(() => _countdown = i);
       await Future.delayed(const Duration(milliseconds: 550));
     }
-    if (!mounted || _phase != _Phase.countdown) return;
+    if (stale()) return;
     _lease?.reclaim();
     if (_audioStarted) {
       _hardSync = true;
@@ -532,14 +602,27 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
   }
 
   Future<void> _retry() async {
+    if (_phase == _Phase.loading) return;
     setState(() => _phase = _Phase.loading);
     _lease?.reclaim();
-    await _startRun();
+    try {
+      await _startRun();
+    } catch (e) {
+      _loadFailed(e);
+    }
   }
 
+  bool _quitting = false;
+
   Future<void> _quit() async {
+    if (_quitting) return;
+    _quitting = true;
     _clock.pause();
-    if (_lease?.current ?? false) await _player.pause();
+    try {
+      if (_lease?.current ?? false) await _player.pause();
+    } catch (_) {
+      // Leaving matters more than a tidy player.
+    }
     if (mounted) Navigator.of(context).pop();
   }
 
@@ -547,23 +630,24 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
     final target = _firstObjectMs - 2200 * mods.rate;
     if (target <= _clock.audioTimeMs) return;
     _audioStartMs = math.max(_audioStartMs, target);
-    _hardSync = true;
-    await _player.seek(target);
-    _clock.seek(target);
+    await _seekTo(target);
   }
 
   void _fail() {
     setState(() => _phase = _Phase.failed);
     _ticker.stop();
-    // Wind the music down.
+    // Wind the music down, unless a retry has taken it over.
+    final run = _run;
+    bool over() => mounted && run == _run && _phase == _Phase.failed && (_lease?.current ?? false);
     () async {
       for (var i = 1; i <= 6; i++) {
         await Future.delayed(const Duration(milliseconds: 90));
-        if (!mounted || !(_lease?.current ?? false)) return;
+        if (!over()) return;
         await _player.setSpeed(math.max(0.3, mods.rate * (1 - i * 0.12)), pitch: math.max(0.3, 1 - i * 0.12));
+        if (!over()) return;
         await _player.setVolume(_settings.musicVolume * (1 - i / 7));
       }
-      if (_lease?.current ?? false) await _player.pause();
+      if (over()) await _player.pause();
     }();
     () async {
       await _saveScore(failed: true);
@@ -575,11 +659,10 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
     if (_phase == _Phase.finished) return;
     setState(() => _phase = _Phase.finished);
     _ticker.stop();
+    final progress = ref.read(progressProvider.notifier);
     final record = await _saveScore(failed: false);
-    if (req.isReplay) {
-      _newMedals = await ref.read(progressProvider.notifier).bump(Counters.replaysWatched);
-    }
-    if (!mounted) return;
+    if (req.isReplay) _newMedals = await progress.bump(Counters.replaysWatched);
+    if (!mounted || _quitting) return;
     final prevBest = _previousBest;
     // The music plays on under the results, as in osu!; the results screen
     // takes over the player and stops it when it closes.
@@ -652,17 +735,24 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
     if (s == null || !req.saveScore || req.isReplay || mods.autoplay || req.isPractice || req.startMs != null) return null;
     final p = s.processor;
     if (p.judged == 0) return null;
-    _previousBest = ref.read(scoresProvider.notifier).best(req.map.id);
+    // Leaving the screen while this saves must not lose the play, and [ref]
+    // is gone with the screen: take what's needed now.
+    final repo = ref.read(servicesProvider).repo;
+    final player = ref.read(profileProvider).name;
+    final scores = ref.read(scoresProvider.notifier);
+    final library = ref.read(libraryProvider.notifier);
+    final progress = ref.read(progressProvider.notifier);
+    _previousBest = scores.best(req.map.id);
     final id = newId();
     var hasReplay = false;
     if (!failed && _recorder.frames.isNotEmpty) {
       try {
-        await ref.read(servicesProvider).repo.saveReplay(Replay(
+        await repo.saveReplay(Replay(
               scoreId: id,
               beatmapId: req.map.id,
               mode: req.map.mode,
               mods: mods,
-              player: ref.read(profileProvider).name,
+              player: player,
               createdAt: DateTime.now(),
               frames: List.of(_recorder.frames),
             ));
@@ -698,9 +788,9 @@ class _PlayScreenState extends ConsumerState<PlayScreen> with SingleTickerProvid
       lanes: _tiles ? req.map.difficulty.lanes : null,
       origin: req.map.origin,
     );
-    await ref.read(scoresProvider.notifier).add(record);
-    await ref.read(libraryProvider.notifier).recordPlay(req.song.id);
-    _newMedals = await ref.read(progressProvider.notifier).check();
+    await scores.add(record);
+    await library.recordPlay(req.song.id);
+    _newMedals = await progress.check();
     return record;
   }
 

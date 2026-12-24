@@ -8,9 +8,10 @@ import '../../core/models/difficulty.dart';
 import '../../core/models/score.dart';
 import '../../core/profile_stats.dart';
 import '../../core/util/rng.dart';
-import '../../platform/native_bridge.dart';
+import '../../data/pack_service.dart';
 import '../../state/providers.dart';
 import '../export_flow.dart';
+import '../import_flow.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/medals.dart';
@@ -76,7 +77,8 @@ class ProfileScreen extends ConsumerWidget {
         progress: ref.read(progressProvider),
         collections: ref.read(collectionsProvider),
       );
-      if (context.mounted) await saveExport(context, ref, path);
+      if (!context.mounted) return await discardExport(path);
+      await saveExport(context, ref, path);
     } catch (e) {
       if (context.mounted) showMessage(context, 'Could not export: $e');
     }
@@ -84,18 +86,28 @@ class ProfileScreen extends ConsumerWidget {
 
   Future<void> _import(BuildContext context, WidgetRef ref) async {
     try {
-      final file = await NativeBridge.instance.pickFile(const ['application/zip', 'application/octet-stream']);
-      if (file == null) return;
-      final services = ref.read(servicesProvider);
-      final tmp = '${services.paths.tmpDir}/profile_${DateTime.now().millisecondsSinceEpoch}.zip';
-      await NativeBridge.instance.copyUri(file.uri, tmp);
-      final r = await services.packs.importProfile(tmp, current: ref.read(settingsProvider));
-      await ref.read(libraryProvider.notifier).refresh();
-      await ref.read(scoresProvider.notifier).reload();
-      await ref.read(settingsProvider.notifier).reload();
-      await ref.read(profileProvider.notifier).reload();
-      await ref.read(progressProvider.notifier).reload();
-      await ref.read(collectionsProvider.notifier).reload();
+      final file = await pickFileOrTell(context, const ['application/zip', 'application/octet-stream']);
+      if (file == null || !context.mounted) return;
+      final packs = ref.read(servicesProvider).packs;
+      final current = ref.read(settingsProvider);
+      final reload = [
+        ref.read(libraryProvider.notifier).refresh,
+        ref.read(scoresProvider.notifier).reload,
+        ref.read(settingsProvider.notifier).reload,
+        ref.read(profileProvider.notifier).reload,
+        ref.read(progressProvider.notifier).reload,
+        ref.read(collectionsProvider.notifier).reload,
+      ];
+      final PackImportResult r;
+      try {
+        r = await withLocalCopy(ref, file, (path) => packs.importProfile(path, current: current));
+      } finally {
+        // Also after an error: whatever did come in is in the database, and
+        // the next save from memory would overwrite it.
+        for (final load in reload) {
+          await load();
+        }
+      }
       if (context.mounted) {
         showMessage(context,
             'Profile imported: ${r.scoresAdded} new score${r.scoresAdded == 1 ? '' : 's'}${r.songsAdded > 0 ? ', ${r.songsAdded} songs' : ''}');

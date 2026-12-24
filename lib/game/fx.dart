@@ -32,12 +32,15 @@ class TextCache {
     final color = raw.withValues(alpha: a);
     final key = '$base|${color.toARGB32()}';
     final hit = _cache[key];
-    if (hit != null) return hit;
-    if (_cache.length >= capacity) {
-      for (final p in _cache.values) {
-        p.dispose();
-      }
-      _cache.clear();
+    if (hit != null) {
+      // Back to the end of the queue: the front is what went unused longest.
+      _cache.remove(key);
+      return _cache[key] = hit;
+    }
+    // Only the oldest goes. Painters hold several texts at once, so clearing
+    // everything here would dispose one about to be drawn.
+    while (_cache.length >= capacity) {
+      _cache.remove(_cache.keys.first)!.dispose();
     }
     return _cache[key] = TextPainter(
       text: TextSpan(text: text, style: style().copyWith(color: color)),

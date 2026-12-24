@@ -110,12 +110,15 @@ jobs:
             echo "::error title=Bad signing secrets::Keystore, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS do not match."
             exit 1
           fi
-          cat > key.properties <<EOF
-          storeFile=rhytmaniac-release.jks
-          storePassword=$ANDROID_KEYSTORE_PASSWORD
-          keyAlias=$ANDROID_KEY_ALIAS
-          keyPassword=$ANDROID_KEY_PASSWORD
-          EOF
+          # In a .properties file a backslash starts an escape and leading
+          # spaces are dropped; "\\" and "\ " keep both.
+          prop() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | sed -e 's/\\/\\\\/g' -e 's/^ /\\ /')"; }
+          {
+            prop storeFile rhytmaniac-release.jks
+            prop storePassword "$ANDROID_KEYSTORE_PASSWORD"
+            prop keyAlias "$ANDROID_KEY_ALIAS"
+            prop keyPassword "$ANDROID_KEY_PASSWORD"
+          } > key.properties
 
       - name: Build APKs
         if: steps.signing.outputs.ready == 'true'
@@ -176,8 +179,8 @@ jobs:
           fail_on_unmatched_files: true
           files: dist/*.apk
           body: |
-            **Install:** download `${{ env.APP_NAME }}-${{ steps.version.outputs.tag }}.apk` on your Android phone and open it (allow installs from your browser or file manager when asked). It updates any earlier release in place and keeps your library.
+            **Install:** download `${{ env.APP_NAME }}-${{ steps.version.outputs.tag }}.apk` on your Android phone and open it (allow installs from your browser or file manager when asked). It updates an earlier `${{ env.APP_NAME }}-vX.Y.apk` in place and keeps your library.
 
-            Smaller per-device builds: `arm64-v8a` (most phones from 2017 on), `armeabi-v7a` (older 32-bit phones), `x86_64` (emulators).
+            Smaller per-device builds: `arm64-v8a` (most phones from 2017 on), `armeabi-v7a` (older 32-bit phones), `x86_64` (emulators). Update with the same kind of build you installed: Android refuses to go from a per-device build to the full one, because the per-device builds carry higher version codes.
 
             Version ${{ steps.version.outputs.name }} · build ${{ steps.version.outputs.code }} · signing certificate SHA-256 `${{ steps.cert.outputs.sha256 }}`

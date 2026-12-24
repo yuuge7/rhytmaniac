@@ -36,6 +36,9 @@ class MusicPlayer {
   static final instance = MusicPlayer._();
   static const _channel = MethodChannel('rhytmaniac/audio');
 
+  /// ExoPlayer's `STATE_ENDED`.
+  static const _stateEnded = 4;
+
   bool _wants = false;
   bool _sounding = false;
   bool _completed = false;
@@ -95,8 +98,10 @@ class MusicPlayer {
     _pos = (m['pos'] as num).toDouble();
     _posWall = wall;
     _sounding = m['playing'] as bool? ?? false;
+    // At the end of the file the native player may still say it wants to
+    // play; there is nothing left to.
     final wants = m['wants'] as bool?;
-    if (wants != null) _wants = wants;
+    if (wants != null) _wants = wants && m['state'] != _stateEnded;
   }
 
   /// Calls the native side and dates the returned state at the middle of
@@ -199,14 +204,21 @@ class AppAudio {
 
   MusicPlayer get player => MusicPlayer.instance;
 
+  /// Loads [path]. If another screen opens something meanwhile the player is
+  /// theirs: this stops touching it and returns a lease that isn't current.
   Future<AudioLease> open(String path) async {
     final lease = ++_lease;
     final p = MusicPlayer.instance;
-    await p.pause();
-    await p.load(path);
-    await p.setSpeed(1.0);
-    await p.setVolume(1.0);
-    await p.seek(0);
+    for (final step in <Future<void> Function()>[
+      p.pause,
+      () => p.load(path),
+      () => p.setSpeed(1.0),
+      () => p.setVolume(1.0),
+      () => p.seek(0),
+    ]) {
+      await step();
+      if (lease != _lease) break;
+    }
     return AudioLease._(this, lease, p);
   }
 

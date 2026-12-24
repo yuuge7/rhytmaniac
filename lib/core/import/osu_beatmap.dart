@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import '../util/sane.dart';
+
 /// A parsed `.osu` difficulty (file format v3–v14). Only what Rhytmaniac
 /// plays is kept: metadata, difficulty settings, timing, breaks and hit
 /// objects.
@@ -163,6 +165,21 @@ class OsuHitObject {
   final double? endTime;
 }
 
+/// osu!'s own limit for coordinates and slider lengths.
+const _maxCoordinate = 131072.0;
+
+/// osu!'s own limit is 9000; no map that can be played comes near this one.
+const _maxSlides = 1000;
+
+double? _number(String s) {
+  final v = double.tryParse(s.trim());
+  return v != null && v.isFinite ? v : null;
+}
+
+double? _time(String s) => songTimeOrNull(_number(s));
+
+double? _coordinate(String s) => finiteOrNull(_number(s), min: -_maxCoordinate, max: _maxCoordinate);
+
 /// Parses `.osu` text. Throws [FormatException] for files that aren't
 /// osu! beatmaps.
 OsuBeatmap parseOsu(String text) {
@@ -201,7 +218,7 @@ OsuBeatmap parseOsu(String text) {
   }
 
   String g(String s, String k, [String d = '']) => kv[s]?[k] ?? d;
-  double n(String s, String k, double d) => double.tryParse(g(s, k)) ?? d;
+  double n(String s, String k, double d) => finiteOr(_number(g(s, k)), d, min: -maxSongMs, max: maxSongMs);
 
   String? background;
   final breaks = <(double, double)>[];
@@ -211,7 +228,7 @@ OsuBeatmap parseOsu(String text) {
     if ((parts[0] == '0' || parts[0] == 'Background') && parts.length >= 3) {
       background ??= _unquote(parts[2]);
     } else if ((parts[0] == '2' || parts[0] == 'Break') && parts.length >= 3) {
-      final s = double.tryParse(parts[1]), en = double.tryParse(parts[2]);
+      final s = _time(parts[1]), en = _time(parts[2]);
       if (s != null && en != null && en > s) breaks.add((s, en));
     }
   }
@@ -220,9 +237,9 @@ OsuBeatmap parseOsu(String text) {
   for (final t in timing) {
     final p = t.split(',');
     if (p.length < 2) continue;
-    final time = double.tryParse(p[0].trim());
-    final beatLength = double.tryParse(p[1].trim());
-    if (time == null || beatLength == null || beatLength.isNaN) continue;
+    final time = _time(p[0]);
+    final beatLength = _number(p[1]);
+    if (time == null || beatLength == null) continue;
     final meter = p.length > 2 ? int.tryParse(p[2].trim()) ?? 4 : 4;
     final uninherited = p.length > 6 ? p[6].trim() == '1' : beatLength > 0;
     final effects = p.length > 7 ? int.tryParse(p[7].trim()) ?? 0 : 0;
@@ -234,14 +251,19 @@ OsuBeatmap parseOsu(String text) {
       kiai: effects & 1 == 1,
     ));
   }
-  points.sort((a, b) => a.time.compareTo(b.time));
+  // At the same time the red point comes first: it resets the velocity its
+  // green partner then sets.
+  _stableSort(points, (a, b) {
+    if (a.time != b.time) return a.time.compareTo(b.time);
+    return a.uninherited == b.uninherited ? 0 : (a.uninherited ? -1 : 1);
+  });
 
   final hits = <OsuHitObject>[];
   for (final o in objects) {
     final p = o.split(',');
     if (p.length < 4) continue;
-    final x = double.tryParse(p[0]) ?? 256, y = double.tryParse(p[1]) ?? 192;
-    final time = double.tryParse(p[2]);
+    final x = _coordinate(p[0]) ?? 256, y = _coordinate(p[1]) ?? 192;
+    final time = _time(p[2]);
     final type = int.tryParse(p[3]) ?? 1;
     if (time == null) continue;
     final newCombo = type & 4 != 0;
@@ -251,7 +273,7 @@ OsuBeatmap parseOsu(String text) {
       final pts = <(double, double)>[];
       for (final c in curve.skip(1)) {
         final xy = c.split(':');
-        if (xy.length == 2) pts.add((double.tryParse(xy[0]) ?? x, double.tryParse(xy[1]) ?? y));
+        if (xy.length == 2) pts.add((_coordinate(xy[0]) ?? x, _coordinate(xy[1]) ?? y));
       }
       hits.add(OsuHitObject(
         kind: OsuObjectKind.slider,
@@ -262,8 +284,8 @@ OsuBeatmap parseOsu(String text) {
         comboSkip: skip,
         curveType: curve.first.isEmpty ? 'B' : curve.first,
         curvePoints: pts,
-        slides: math.max(1, int.tryParse(p[6]) ?? 1),
-        length: double.tryParse(p[7]) ?? 0,
+        slides: (int.tryParse(p[6]) ?? 1).clamp(1, _maxSlides),
+        length: _coordinate(p[7]) ?? 0,
       ));
     } else if (type & 8 != 0 && p.length >= 6) {
       hits.add(OsuHitObject(
@@ -273,7 +295,7 @@ OsuBeatmap parseOsu(String text) {
         time: time,
         newCombo: true,
         comboSkip: skip,
-        endTime: double.tryParse(p[5]),
+        endTime: _time(p[5]),
       ));
     } else if (type & 128 != 0 && p.length >= 6) {
       hits.add(OsuHitObject(
@@ -283,13 +305,13 @@ OsuBeatmap parseOsu(String text) {
         time: time,
         newCombo: newCombo,
         comboSkip: skip,
-        endTime: double.tryParse(p[5].split(':').first),
+        endTime: _time(p[5].split(':').first),
       ));
     } else {
       hits.add(OsuHitObject(kind: OsuObjectKind.circle, x: x, y: y, time: time, newCombo: newCombo, comboSkip: skip));
     }
   }
-  hits.sort((a, b) => a.time.compareTo(b.time));
+  _stableSort(hits, (a, b) => a.time.compareTo(b.time));
 
   return OsuBeatmap(
     formatVersion: formatVersion,
@@ -315,6 +337,18 @@ OsuBeatmap parseOsu(String text) {
     timingPoints: points,
     hitObjects: hits,
   );
+}
+
+/// Sorts keeping equal items in their order, which [List.sort] doesn't.
+void _stableSort<T>(List<T> items, int Function(T, T) compare) {
+  final indexed = [for (var i = 0; i < items.length; i++) (i, items[i])]
+    ..sort((a, b) {
+      final c = compare(a.$2, b.$2);
+      return c != 0 ? c : a.$1.compareTo(b.$1);
+    });
+  for (var i = 0; i < items.length; i++) {
+    items[i] = indexed[i].$2;
+  }
 }
 
 List<String> _csv(String line) {
@@ -376,7 +410,9 @@ List<(double, double)> _bezierSegments(List<(double, double)> ctrl) {
 }
 
 List<(double, double)> _bezier(List<(double, double)> c, bool includeFirst) {
-  if (c.length == 2) return includeFirst ? c : [c[1]];
+  // Two points are a line; hundreds in one segment only appear in files built
+  // to stall whoever evaluates them.
+  if (c.length == 2 || c.length > 300) return includeFirst ? c : c.sublist(1);
   var approxLen = 0.0;
   for (var i = 1; i < c.length; i++) {
     approxLen += _dist(c[i - 1], c[i]);

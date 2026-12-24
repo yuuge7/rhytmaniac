@@ -89,10 +89,13 @@ class ProfileStats {
     final today = _day(now ?? DateTime.now());
     final days = scores.map((s) => _day(s.timestamp)).toSet();
     var streak = 0;
-    var cursor = days.contains(today) ? today : today.subtract(const Duration(days: 1));
+    // By calendar day, not by 24 hours: days are 23 or 25 hours long when the
+    // clocks change.
+    DateTime dayBefore(DateTime d) => DateTime(d.year, d.month, d.day - 1);
+    var cursor = days.contains(today) ? today : dayBefore(today);
     while (days.contains(cursor)) {
       streak++;
-      cursor = cursor.subtract(const Duration(days: 1));
+      cursor = dayBefore(cursor);
     }
 
     int hits(ScoreRecord s) => s.count(Judgment.perfect) + s.count(Judgment.great) + s.count(Judgment.good);

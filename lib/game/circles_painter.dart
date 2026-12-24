@@ -390,7 +390,7 @@ class CirclesPainter extends CustomPainter {
       ..strokeWidth = 10;
     canvas.drawArc(Rect.fromCircle(center: center, radius: radius), -math.pi / 2, 2 * math.pi * ratio, false, _stroke);
     // Shrinking time ring.
-    final remaining = ((o.endMs - t) / (o.endMs - o.timeMs)).clamp(0.0, 1.0);
+    final remaining = ((o.endMs - t) / math.max(1, o.endMs - o.timeMs)).clamp(0.0, 1.0);
     _stroke
       ..color = Palette.bone.withValues(alpha: 0.5 * a)
       ..strokeWidth = 2;

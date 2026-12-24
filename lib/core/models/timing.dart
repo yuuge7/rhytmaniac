@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import '../util/sane.dart';
+
 /// A stretch of the song with one tempo. Beats fall on
 /// `timeMs + k * beatLengthMs`; the section runs until the next point.
 ///
@@ -16,6 +18,11 @@ class TimingPoint {
   /// A beat of this section (its first one, for every point but the first).
   final double timeMs;
   final double beatLengthMs;
+
+  /// Beats outside this range are a broken or joke file, and would leave a
+  /// grid with more lines than there is time to draw.
+  static const minBeatLengthMs = 6.0;
+  static const maxBeatLengthMs = 60000.0;
 
   /// Beats per bar.
   final int meter;
@@ -49,10 +56,10 @@ class TimingPoint {
       };
 
   factory TimingPoint.fromJson(Map<String, dynamic> j) => TimingPoint(
-        timeMs: (j['timeMs'] as num).toDouble(),
-        beatLengthMs: (j['beatLengthMs'] as num).toDouble(),
-        meter: (j['meter'] as num?)?.toInt() ?? 4,
-        barOffsetBeats: (j['barOffsetBeats'] as num?)?.toInt() ?? 0,
+        timeMs: finiteOr(j['timeMs'], 0, min: -maxSongMs, max: maxSongMs),
+        beatLengthMs: finiteOr(j['beatLengthMs'], 500, min: minBeatLengthMs, max: maxBeatLengthMs),
+        meter: intOr(j['meter'], 4, min: 1, max: 64),
+        barOffsetBeats: intOr(j['barOffsetBeats'], 0),
         triplet: j['triplet'] as bool? ?? false,
       );
 
@@ -217,9 +224,10 @@ class TimeSpan {
 
   List<double> toJson() => [_r1(startMs), _r1(endMs)];
 
-  static TimeSpan fromJson(Object? j) {
-    final l = j as List;
-    return TimeSpan((l[0] as num).toDouble(), (l[1] as num).toDouble());
+  static TimeSpan? tryFromJson(Object? j) {
+    if (j is! List || j.length < 2) return null;
+    final start = songTimeOrNull(j[0]), end = songTimeOrNull(j[1]);
+    return start == null || end == null || end < start ? null : TimeSpan(start, end);
   }
 }
 

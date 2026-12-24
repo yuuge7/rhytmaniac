@@ -1,12 +1,41 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/medals.dart';
+import '../core/util/ids.dart';
 import '../data/pack_service.dart';
 import '../platform/native_bridge.dart';
 import '../state/providers.dart';
 import 'widgets/common.dart';
 import 'widgets/medals.dart';
+
+/// The system file picker; says so when the phone has none.
+Future<PickedFile?> pickFileOrTell(BuildContext context, List<String> mimeTypes) async {
+  try {
+    return await NativeBridge.instance.pickFile(mimeTypes);
+  } on PlatformException catch (e) {
+    if (context.mounted) showMessage(context, e.message ?? 'Could not open the file picker');
+    return null;
+  }
+}
+
+/// Runs [work] on a private copy of [file], which is deleted afterwards.
+Future<T> withLocalCopy<T>(WidgetRef ref, PickedFile file, Future<T> Function(String path) work) async {
+  final copy = File('${ref.read(servicesProvider).paths.tmpDir}/incoming_${newId()}.zip');
+  try {
+    await NativeBridge.instance.copyUri(file.uri, copy.path);
+    return await work(copy.path);
+  } finally {
+    try {
+      await copy.delete();
+    } on FileSystemException {
+      // Never written.
+    }
+  }
+}
 
 /// Imports a song or video; the progress card in the library shows how it goes.
 Future<void> importSongFile(BuildContext context, WidgetRef ref, PickedFile file) async {
@@ -43,12 +72,16 @@ Future<void> importOszFile(BuildContext context, WidgetRef ref, PickedFile file)
 
 /// Imports a Rhytmaniac song pack. Returns false when the file isn't one.
 Future<bool> importPackFile(BuildContext context, WidgetRef ref, PickedFile file, {bool quietIfNotPack = false}) async {
+  final packs = ref.read(servicesProvider).packs;
+  final library = ref.read(libraryProvider.notifier);
   try {
-    final services = ref.read(servicesProvider);
-    final tmp = '${services.paths.tmpDir}/incoming_${DateTime.now().millisecondsSinceEpoch}.zip';
-    await NativeBridge.instance.copyUri(file.uri, tmp);
-    final r = await services.packs.importSongPack(tmp);
-    await ref.read(libraryProvider.notifier).refresh();
+    final PackImportResult r;
+    try {
+      r = await withLocalCopy(ref, file, packs.importSongPack);
+    } finally {
+      // Songs that came in before a damaged one stay.
+      await library.refresh();
+    }
     if (context.mounted) {
       showMessage(context, r.songsAdded == 0 && r.mapsAdded == 0
           ? 'Nothing new in this pack'
@@ -77,7 +110,7 @@ Future<void> openIncomingFile(BuildContext context, WidgetRef ref, PickedFile fi
   final mime = (file.mime ?? '').toLowerCase();
   if (name.endsWith('.osz') || mime.contains('osu')) {
     await importOszFile(context, ref, file);
-  } else if (name.endsWith('.zip')) {
+  } else if (name.endsWith('.zip') || mime == 'application/zip' || mime == 'application/x-zip-compressed') {
     // A pack, or an .osz someone renamed.
     final wasPack = await importPackFile(context, ref, file, quietIfNotPack: true);
     if (!wasPack && context.mounted) await importOszFile(context, ref, file);

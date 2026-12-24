@@ -2,6 +2,8 @@ package com.rhytmaniac.rhytmaniac
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -92,13 +94,25 @@ class MainActivity : FlutterActivity() {
                 }
             else -> null
         }
-        if (uri == null) return false
-        openedFile = try {
-            describe(uri)
-        } catch (_: Exception) {
-            mapOf("uri" to uri.toString(), "name" to (uri.lastPathSegment ?: "file"), "size" to null, "mime" to intent?.type)
-        }
+        if (uri == null || !mayOpen(uri)) return false
+        openedFile = describeOrGuess(uri, intent?.type)
         return true
+    }
+
+    /**
+     * Any app can hand us a link. We read it with our own rights, so a file://
+     * link into our private folder would import our own database.
+     */
+    private fun mayOpen(uri: Uri): Boolean = when (uri.scheme) {
+        ContentResolver.SCHEME_CONTENT -> true
+        ContentResolver.SCHEME_FILE -> try {
+            val path = File(uri.path ?: "").canonicalFile
+            listOfNotNull(filesDir.parentFile, createDeviceProtectedStorageContext().filesDir.parentFile)
+                .none { path.startsWith(it.canonicalFile) }
+        } catch (_: java.io.IOException) {
+            false
+        }
+        else -> false
     }
 
     /** Fastest mode at the current resolution, or the one nearest 60 Hz. */
@@ -138,9 +152,16 @@ class MainActivity : FlutterActivity() {
         audio?.onHostPause()
     }
 
+    override fun onResume() {
+        super.onResume()
+        audio?.onHostResume()
+    }
+
     override fun onDestroy() {
         audio?.release()
         audio = null
+        // Work under way finishes; the threads end with it.
+        executor.shutdown()
         super.onDestroy()
     }
 
@@ -218,7 +239,9 @@ class MainActivity : FlutterActivity() {
             try {
                 val value = work()
                 main.post { result.success(value) }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // OutOfMemoryError too: a file too big to read is an error message,
+                // not a crash.
                 main.post { result.error(e.javaClass.simpleName, e.message ?: e.toString(), null) }
             }
         }
@@ -235,6 +258,18 @@ class MainActivity : FlutterActivity() {
         return true
     }
 
+    /** Opens a system picker for [pendingResult], or fails it when there is none. */
+    private fun launchPicker(intent: Intent, requestCode: Int) {
+        try {
+            startActivityForResult(intent, requestCode)
+        } catch (_: ActivityNotFoundException) {
+            val result = pendingResult
+            pendingResult = null
+            pendingSaveSource = null
+            result?.error("no_picker", "This phone has no app for choosing files", null)
+        }
+    }
+
     private fun pickFile(mimeTypes: List<String>, result: MethodChannel.Result) {
         if (!takePending(result)) return
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -242,12 +277,12 @@ class MainActivity : FlutterActivity() {
             type = if (mimeTypes.size == 1) mimeTypes[0] else "*/*"
             if (mimeTypes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
         }
-        startActivityForResult(intent, REQ_PICK_FILE)
+        launchPicker(intent, REQ_PICK_FILE)
     }
 
     private fun pickFolder(result: MethodChannel.Result) {
         if (!takePending(result)) return
-        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_FOLDER)
+        launchPicker(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_PICK_FOLDER)
     }
 
     private fun createDocument(source: String, name: String, mime: String, result: MethodChannel.Result) {
@@ -258,7 +293,7 @@ class MainActivity : FlutterActivity() {
             type = mime
             putExtra(Intent.EXTRA_TITLE, name)
         }
-        startActivityForResult(intent, REQ_CREATE_DOC)
+        launchPicker(intent, REQ_CREATE_DOC)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -280,13 +315,15 @@ class MainActivity : FlutterActivity() {
         val result = pendingResult ?: return
         if (requestCode !in listOf(REQ_PICK_FILE, REQ_PICK_FOLDER, REQ_CREATE_DOC)) return
         pendingResult = null
+        val source = pendingSaveSource
+        pendingSaveSource = null
         val uri = data?.data
         if (resultCode != Activity.RESULT_OK || uri == null) {
             result.success(null)
             return
         }
         when (requestCode) {
-            REQ_PICK_FILE -> result.success(describe(uri))
+            REQ_PICK_FILE -> background(result) { describeOrGuess(uri, null) }
             REQ_PICK_FOLDER -> {
                 try {
                     contentResolver.takePersistableUriPermission(
@@ -298,20 +335,23 @@ class MainActivity : FlutterActivity() {
                 result.success(mapOf("uri" to uri.toString(), "name" to treeName(uri)))
             }
             REQ_CREATE_DOC -> {
-                val source = pendingSaveSource
-                pendingSaveSource = null
                 if (source == null) {
                     result.success(null)
                     return
                 }
                 background(result) {
-                    contentResolver.openOutputStream(uri, "w")!!.use { out ->
-                        FileInputStream(source).use { it.copyTo(out, 1 shl 16) }
-                    }
-                    (describe(uri)["name"] as? String) ?: uri.toString()
+                    writeTo(uri, source)
+                    describeOrGuess(uri, null)["name"] as String
                 }
             }
         }
+    }
+
+    /** Like [describe], for providers that refuse to answer. */
+    private fun describeOrGuess(uri: Uri, mime: String?): Map<String, Any?> = try {
+        describe(uri)
+    } catch (_: Exception) {
+        mapOf("uri" to uri.toString(), "name" to (uri.lastPathSegment ?: "file"), "size" to null, "mime" to mime)
     }
 
     private fun describe(uri: Uri): Map<String, Any?> {
@@ -353,6 +393,20 @@ class MainActivity : FlutterActivity() {
 
     // --- Saving exports -------------------------------------------------------------
 
+    /**
+     * Replaces what is at [uri] with the file [source]. "wt" truncates: since
+     * Android 10 plain "w" may leave the end of a longer old file in place,
+     * which breaks a zip. Some providers only know "w".
+     */
+    private fun writeTo(uri: Uri, source: String) {
+        val out = try {
+            contentResolver.openOutputStream(uri, "wt")
+        } catch (_: Exception) {
+            null
+        } ?: contentResolver.openOutputStream(uri, "w") ?: throw IllegalStateException("Could not open the file for writing")
+        out.use { o -> FileInputStream(source).use { it.copyTo(o, 1 shl 16) } }
+    }
+
     private fun saveToDownloads(source: String, name: String, mime: String): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return saveToDownloadsLegacy(source, name)
         val values = ContentValues().apply {
@@ -364,12 +418,16 @@ class MainActivity : FlutterActivity() {
         val resolver = contentResolver
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: throw IllegalStateException("Could not create the file in Downloads")
-        resolver.openOutputStream(uri, "w")!!.use { out ->
-            FileInputStream(source).use { it.copyTo(out, 1 shl 16) }
+        try {
+            writeTo(uri, source)
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } catch (e: Throwable) {
+            // Half a file is no use to anyone.
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
         }
-        values.clear()
-        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-        resolver.update(uri, values, null, null)
         return "Download/Rhytmaniac/$name"
     }
 
@@ -386,7 +444,12 @@ class MainActivity : FlutterActivity() {
             target = File(dir, "${name.substring(0, dot)} ($n)${name.substring(dot)}")
             n++
         }
-        FileInputStream(source).use { input -> target.outputStream().use { input.copyTo(it, 1 shl 16) } }
+        try {
+            FileInputStream(source).use { input -> target.outputStream().use { input.copyTo(it, 1 shl 16) } }
+        } catch (e: Throwable) {
+            target.delete()
+            throw e
+        }
         MediaScannerConnection.scanFile(this, arrayOf(target.absolutePath), null, null)
         return "Download/Rhytmaniac/${target.name}"
     }
@@ -395,8 +458,11 @@ class MainActivity : FlutterActivity() {
         val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
         val doc = DocumentsContract.createDocument(contentResolver, parent, mime, name)
             ?: throw IllegalStateException("Could not create the file in the chosen folder")
-        contentResolver.openOutputStream(doc, "w")!!.use { out ->
-            FileInputStream(source).use { it.copyTo(out, 1 shl 16) }
+        try {
+            writeTo(doc, source)
+        } catch (e: Throwable) {
+            runCatching { DocumentsContract.deleteDocument(contentResolver, doc) }
+            throw e
         }
         return "${treeName(tree)}/$name"
     }

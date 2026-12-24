@@ -5,6 +5,7 @@ import '../models/beatmap.dart';
 import '../models/difficulty.dart';
 import '../models/timing.dart';
 import '../rating/star_rating.dart';
+import '../util/sane.dart';
 import 'osu_beatmap.dart';
 
 /// Why an osu! difficulty wasn't converted.
@@ -26,7 +27,7 @@ Beatmap? convertOsu(OsuBeatmap osu, {required String songId, required String id,
   final meta = BeatmapMetadata(title: osu.displayTitle, artist: osu.displayArtist, creator: osu.creator);
   final timing = [
     for (final p in osu.redPoints)
-      TimingPoint(timeMs: p.time, beatLengthMs: p.beatLength.clamp(6.0, 60000.0), meter: p.meter.clamp(1, 16)),
+      TimingPoint(timeMs: p.time, beatLengthMs: _beatLength(p), meter: p.meter.clamp(1, 16)),
   ];
   final lastTime = osu.hitObjects.isEmpty
       ? 0.0
@@ -65,20 +66,25 @@ class _Rotation {
       Point2(offsetX + (384 - y + radiusPx) * scale, (offsetY + (x + radiusPx) * scale) / circlesYScale);
 }
 
+double _beatLength(OsuTimingPoint red) =>
+    red.beatLength.clamp(TimingPoint.minBeatLengthMs, TimingPoint.maxBeatLengthMs);
+
 double _approachMs(double ar) => ar < 5 ? 1800 - 120 * ar : 1200 - 150 * (ar - 5);
 
 /// Our 0..10 window strictness for a Perfect window of [perfectMs].
 double _hitWindowFor(double perfectMs) => ((1.4 - perfectMs / 40) / 0.08).clamp(-2.0, 12.0);
 
 Beatmap _standard(OsuBeatmap osu, BeatmapMetadata meta, String songId, String id, DateTime createdAt) {
-  final radiusPx = 54.4 - 4.48 * osu.cs;
+  // Settings beyond osu!'s 0..10 only come from broken files; a circle size
+  // past 12 would even make the radius negative.
+  final radiusPx = 54.4 - 4.48 * osu.cs.clamp(0.0, 10.0);
   final toPortrait = _Rotation(radiusPx);
   final radius = radiusPx * toPortrait.scale;
   final params = DifficultyParams.level(GameMode.circles, 2).copyWith(
     preset: DifficultyPreset.custom,
     circleSize: (0.115 - radius) / 0.0055,
-    approachMs: _approachMs(osu.ar).clamp(300.0, 2400.0),
-    hitWindow: _hitWindowFor(80 - 6 * osu.od),
+    approachMs: _approachMs(osu.ar.clamp(0.0, 10.0)),
+    hitWindow: _hitWindowFor(80 - 6 * osu.od.clamp(0.0, 10.0)),
     hpDrain: osu.hp.clamp(0.0, 10.0),
     spinners: true,
   );
@@ -98,14 +104,15 @@ Beatmap _standard(OsuBeatmap osu, BeatmapMetadata meta, String songId, String id
         out.add(CircleObject(type: CircleObjectType.spinner, timeMs: o.time, x: 0.5, y: 0.5, comboIndex: combo, endTimeMs: end));
       case OsuObjectKind.slider:
         final red = osu.redAt(o.time);
-        final velocity = osu.sliderMultiplier * 100 * osu.velocityAt(o.time) / red.beatLength; // px per ms
+        final beat = _beatLength(red);
+        final velocity = osu.sliderMultiplier * 100 * osu.velocityAt(o.time) / beat; // px per ms
         final pathPx = simplifyPath(osuSliderPath(o), 5);
-        if (pathPx.length < 2 || velocity <= 0 || o.length <= 0) {
+        final end = o.time + o.length / velocity * o.slides;
+        if (pathPx.length < 2 || o.length <= 0 || end < o.time + 1 || end > maxSongMs) {
           final p = toPortrait(o.x, o.y);
           out.add(CircleObject(type: CircleObjectType.circle, timeMs: o.time, x: p.x, y: p.y, comboIndex: combo));
           continue;
         }
-        final span = o.length / velocity;
         final path = pathPx.map((q) => toPortrait(q.$1, q.$2)).toList();
         out.add(CircleObject(
           type: CircleObjectType.slider,
@@ -116,8 +123,8 @@ Beatmap _standard(OsuBeatmap osu, BeatmapMetadata meta, String songId, String id
           path: path,
           curve: SliderPathKind.linear,
           repeats: o.slides - 1,
-          tickMs: red.beatLength / osu.sliderTickRate,
-          endTimeMs: o.time + span * o.slides,
+          tickMs: beat / osu.sliderTickRate,
+          endTimeMs: end,
         ));
       case OsuObjectKind.circle:
         final p = toPortrait(o.x, o.y);
@@ -156,7 +163,7 @@ Beatmap _mania(OsuBeatmap osu, BeatmapMetadata meta, String songId, String id, D
   final params = DifficultyParams.level(GameMode.tiles, 2, lanes: keys).copyWith(
     preset: DifficultyPreset.custom,
     lanes: keys,
-    hitWindow: _hitWindowFor(64 - 3 * osu.od),
+    hitWindow: _hitWindowFor(64 - 3 * osu.od.clamp(0.0, 10.0)),
     hpDrain: osu.hp.clamp(0.0, 10.0),
     scrollSpeed: 2.6,
   );

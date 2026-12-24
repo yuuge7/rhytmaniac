@@ -31,6 +31,9 @@ import java.io.File
 class GameAudio(private val context: Context, private val channel: MethodChannel) : Player.Listener {
     private var player: ExoPlayer? = null
     private var loadedPath: String? = null
+
+    /** The activity is behind something else: nothing may start playing. */
+    private var hostPaused = false
     private val pendingLoads = mutableListOf<MethodChannel.Result>()
 
     private var pool: SoundPool? = null
@@ -41,7 +44,7 @@ class GameAudio(private val context: Context, private val channel: MethodChannel
         when (call.method) {
             "load" -> load(call.argument<String>("path")!!, result)
             "play" -> {
-                player?.play()
+                if (!hostPaused) player?.play()
                 result.success(state())
             }
             "pause" -> {
@@ -151,7 +154,11 @@ class GameAudio(private val context: Context, private val channel: MethodChannel
             pendingLoads.clear()
             for (r in waiting) r.success(info(p))
         }
-        if (playbackState == Player.STATE_ENDED) send("completed")
+        if (playbackState == Player.STATE_ENDED) {
+            // Otherwise the next seek would start the music by itself.
+            p.pause()
+            send("completed")
+        }
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) = send("playing")
@@ -171,11 +178,16 @@ class GameAudio(private val context: Context, private val channel: MethodChannel
 
     /** Called when the activity leaves the foreground. */
     fun onHostPause() {
+        hostPaused = true
         val p = player ?: return
         if (p.playWhenReady) {
             p.pause()
             send("interrupted")
         }
+    }
+
+    fun onHostResume() {
+        hostPaused = false
     }
 
     // --- sound effects ------------------------------------------------------------------

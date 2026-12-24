@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import '../models/beatmap.dart';
 import '../models/difficulty.dart';
 import '../models/score.dart';
@@ -89,15 +91,21 @@ abstract class GameSession {
   double _lastDrainAt = double.nan;
 
   /// Passive health drain while objects are in play (not before the first,
-  /// after the last or during breaks), like osu!'s HP drain.
+  /// after the last or during breaks), like osu!'s HP drain. Counts exactly
+  /// the time in play since the last call, so the total doesn't depend on
+  /// where frames fall.
   void applyDrain(double t) {
     final last = _lastDrainAt;
     _lastDrainAt = t;
-    if (last.isNaN) return;
-    final dt = t - last;
-    if (dt <= 0 || dt > 1000 || mods.autoplay) return;
-    if (t < firstObjectMs || t > endTimeMs || breakAt(t) != null) return;
-    processor.drain(drainPerSecond(hpDrain, mods) * realMs(dt, _rate) / 1000);
+    if (last.isNaN || t <= last || mods.autoplay) return;
+    double overlap(double from, double to) => math.max(0.0, math.min(t, to) - math.max(last, from));
+    var active = overlap(firstObjectMs, endTimeMs);
+    if (active <= 0) return;
+    for (final b in breaks) {
+      if (b.startMs >= t) break;
+      active -= overlap(b.startMs, b.endMs);
+    }
+    if (active > 0) processor.drain(drainPerSecond(hpDrain, mods) * realMs(active, _rate) / 1000);
   }
 
   /// Health lost per real second of play.

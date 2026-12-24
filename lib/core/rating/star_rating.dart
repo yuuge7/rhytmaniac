@@ -111,7 +111,7 @@ double circlesStarRating(List<CircleObject> objects, DifficultyParams p, {double
       sectionEnd += _sectionMs;
     }
     final strainTime = math.max(50.0, t - prevTime);
-    final travel = prev.isSlider && prev.path != null ? norm(SliderCurve(prev.path!, samples: 16).length) : 0.0;
+    final travel = norm(SliderCurve.of(prev, samples: 16)?.length ?? 0);
     final jump = norm(playfieldDistance(prev.endPosition, Point2(o.x, o.y)));
     final aimValue = (math.pow(travel, 0.99) + math.pow(jump, 0.99)) / strainTime;
     final spacing = math.min(125.0, travel + jump);

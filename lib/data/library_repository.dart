@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:path/path.dart' as p;
 import 'package:sembast/sembast.dart';
 
 import '../core/models/analysis.dart';
@@ -50,6 +51,46 @@ class LibraryRepository {
     });
     final dir = Directory(paths.songDir(id));
     if (await dir.exists()) await dir.delete(recursive: true);
+  }
+
+  /// Creates the folder of a song about to be imported, marked as unfinished
+  /// until [finishImport]. If the app is killed in between,
+  /// [cleanUnfinishedImports] recognises what was left behind.
+  Future<void> beginImport(String id) async {
+    await Directory(paths.songDir(id)).create(recursive: true);
+    await File(paths.importMarker(id)).writeAsString('');
+  }
+
+  /// Puts the imported song in the index; from here on it is there to stay.
+  Future<void> finishImport(Song song) async {
+    await putSong(song);
+    try {
+      await File(paths.importMarker(song.id)).delete();
+    } on FileSystemException {
+      // Startup clears it: the song is in the index.
+    }
+  }
+
+  /// Removes what imports that never finished left on disk and in the index.
+  /// Only folders marked by [beginImport] are touched.
+  Future<void> cleanUnfinishedImports() async {
+    final root = Directory(paths.songsDir);
+    if (!await root.exists()) return;
+    await for (final e in root.list()) {
+      if (e is! Directory) continue;
+      final id = p.basename(e.path);
+      final marker = File(paths.importMarker(id));
+      try {
+        if (!await marker.exists()) continue;
+        if (await song(id) == null) {
+          await deleteSong(id);
+        } else {
+          await marker.delete();
+        }
+      } on FileSystemException {
+        // Next start tries again.
+      }
+    }
   }
 
   // --- analysis ------------------------------------------------------------------
@@ -177,14 +218,14 @@ class LibraryRepository {
     return PlayerProfile.fromJson(v == null ? null : Map<String, dynamic>.from(v));
   }
 
-  Future<void> saveProfile(PlayerProfile p) => database.kv.record('profile').put(_db, p.toJson());
+  Future<void> saveProfile(PlayerProfile profile) => database.kv.record('profile').put(_db, profile.toJson());
 
   Future<Progress> progress() async {
     final v = await database.kv.record('progress').get(_db);
     return Progress.fromJson(v == null ? null : Map<String, dynamic>.from(v));
   }
 
-  Future<void> saveProgress(Progress p) => database.kv.record('progress').put(_db, p.toJson());
+  Future<void> saveProgress(Progress progress) => database.kv.record('progress').put(_db, progress.toJson());
 
   /// Named song collections: `{ name: [songId, …] }`.
   Future<Map<String, List<String>>> collections() async {

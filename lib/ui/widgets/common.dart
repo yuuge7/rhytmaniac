@@ -63,17 +63,23 @@ class SongArt extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final path = coverPath;
-    Widget child;
-    if (path != null && File(path).existsSync()) {
-      child = Image.file(File(path), fit: BoxFit.cover, width: size, height: size, cacheWidth: (size * 3).round());
-    } else {
-      child = Container(
-        color: Palette.inkDeep,
-        padding: EdgeInsets.symmetric(horizontal: size * 0.08),
-        alignment: Alignment.center,
-        child: SignalStrip(fingerprint: _downsample(song.fingerprint, 16), height: size * 0.7),
-      );
-    }
+    Widget strip() => Container(
+          color: Palette.inkDeep,
+          padding: EdgeInsets.symmetric(horizontal: size * 0.08),
+          alignment: Alignment.center,
+          child: SignalStrip(fingerprint: _downsample(song.fingerprint, 16), height: size * 0.7),
+        );
+    final child = path != null && File(path).existsSync()
+        ? Image.file(
+            File(path),
+            fit: BoxFit.cover,
+            width: size,
+            height: size,
+            cacheWidth: (size * 3).round(),
+            // Covers from .osz sets and packs can be anything.
+            errorBuilder: (_, _, _) => strip(),
+          )
+        : strip();
     return ClipRRect(
       borderRadius: BorderRadius.circular(radius),
       child: SizedBox(width: size, height: size, child: child),

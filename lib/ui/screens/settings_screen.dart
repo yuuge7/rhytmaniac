@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -113,8 +114,14 @@ class SettingsScreen extends ConsumerWidget {
                 TextButton(onPressed: () => set(s.copyWith(clearExportFolder: true)), child: const Text('Reset')),
               TextButton(
                 onPressed: () async {
-                  final f = await NativeBridge.instance.pickFolder();
-                  if (f != null) set(s.copyWith(exportFolderUri: f.uri, exportFolderName: f.name));
+                  final settings = ref.read(settingsProvider.notifier);
+                  try {
+                    final f = await NativeBridge.instance.pickFolder();
+                    if (f == null) return;
+                    await settings.update(ref.read(settingsProvider).copyWith(exportFolderUri: f.uri, exportFolderName: f.name));
+                  } on PlatformException catch (e) {
+                    if (context.mounted) showMessage(context, e.message ?? 'Could not open the folder picker');
+                  }
                 },
                 child: const Text('Change'),
               ),

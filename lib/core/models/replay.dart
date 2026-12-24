@@ -32,6 +32,14 @@ class ReplayFrame {
   final double y;
 
   int get lane => id;
+
+  /// This input as a replay file stores it. Live play uses the same values,
+  /// so a hit on the very edge of a window or circle is judged alike both
+  /// times. The time rounds up: it may not fall before what the session
+  /// already played.
+  ReplayFrame quantized() => ReplayFrame((timeMs * 10).ceilToDouble() / 10, action, id, _r4(x), _r4(y));
+
+  static double _r4(double v) => (v * 10000).roundToDouble() / 10000;
 }
 
 /// The inputs of one run. Playing them back through a fresh session gives
@@ -71,8 +79,8 @@ class Replay {
         ..add(f.id);
       if (f.action == ReplayAction.down || f.action == ReplayAction.move) {
         flat
-          ..add((f.x * 10000).round() / 10000)
-          ..add((f.y * 10000).round() / 10000);
+          ..add(ReplayFrame._r4(f.x))
+          ..add(ReplayFrame._r4(f.y));
       } else {
         flat
           ..add(0)
@@ -125,12 +133,14 @@ class ReplayRecorder {
   final List<ReplayFrame> frames = [];
   final Map<int, ReplayFrame> _lastMove = {};
 
-  void add(ReplayFrame f) {
+  /// Records [f]. False when a move was thinned out: the session shouldn't
+  /// see it either, or the replay would play a different run.
+  bool add(ReplayFrame f) {
     if (f.action == ReplayAction.move) {
       final last = _lastMove[f.id];
       if (last != null) {
         final dx = f.x - last.x, dy = f.y - last.y;
-        if (f.timeMs - last.timeMs < moveIntervalMs && dx * dx + dy * dy < 0.0004) return;
+        if (f.timeMs - last.timeMs < moveIntervalMs && dx * dx + dy * dy < 0.0004) return false;
       }
       _lastMove[f.id] = f;
     } else if (f.action == ReplayAction.up) {
@@ -139,6 +149,7 @@ class ReplayRecorder {
       _lastMove[f.id] = f;
     }
     frames.add(f);
+    return true;
   }
 
   void clear() {

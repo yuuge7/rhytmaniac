@@ -1,3 +1,4 @@
+import '../util/sane.dart';
 import 'difficulty.dart';
 
 enum AnalysisStatus { pending, ready, failed }
@@ -118,22 +119,24 @@ class Song {
         id: j['id'] as String,
         title: j['title'] as String? ?? 'Untitled',
         artist: j['artist'] as String? ?? '',
-        durationMs: (j['durationMs'] as num?)?.toDouble() ?? 0,
-        bpm: (j['bpm'] as num?)?.toDouble() ?? 0,
+        durationMs: finiteOr(j['durationMs'], 0, min: 0, max: maxSongMs),
+        bpm: finiteOr(j['bpm'], 0, min: 0, max: 10000),
         addedAt: DateTime.tryParse(j['addedAt'] as String? ?? '')?.toLocal() ?? DateTime.now(),
         sourceFile: j['sourceFile'] as String,
         contentHash: j['contentHash'] as String? ?? '',
         hasVideo: j['hasVideo'] as bool? ?? false,
         coverFile: j['coverFile'] as String?,
-        offsetMs: (j['offsetMs'] as num?)?.toDouble() ?? 0,
-        playCount: (j['playCount'] as num?)?.toInt() ?? 0,
+        offsetMs: finiteOr(j['offsetMs'], 0, min: -2000, max: 2000),
+        playCount: intOr(j['playCount'], 0, min: 0),
         lastPlayedAt: DateTime.tryParse(j['lastPlayedAt'] as String? ?? '')?.toLocal(),
         status: AnalysisStatus.values.asNameMap()[j['status']] ?? AnalysisStatus.pending,
-        fingerprint: (j['fingerprint'] as List? ?? const [])
-            .map((c) => (c as List).map((v) => (v as num).toDouble()).toList())
-            .toList(),
+        // Everything that draws it reads three bands per column.
+        fingerprint: [
+          for (final c in j['fingerprint'] as List? ?? const [])
+            if (c is List && c.length >= 3) [for (final v in c.take(3)) finiteOr(v, 0, min: 0, max: 1)],
+        ],
         isDemo: j['isDemo'] as bool? ?? false,
-        previewMs: (j['previewMs'] as num?)?.toDouble(),
+        previewMs: finiteOrNull(j['previewMs'], min: 0, max: maxSongMs),
         favorite: j['favorite'] as bool? ?? false,
       );
 }
@@ -187,12 +190,12 @@ class BeatmapSummary {
         songId: j['songId'] as String,
         mode: GameMode.values.asNameMap()[j['mode']] ?? GameMode.tiles,
         name: j['name'] as String? ?? '',
-        stars: (j['stars'] as num?)?.toDouble() ?? 0,
+        stars: finiteOr(j['stars'], 0, min: 0, max: 1000),
         preset: DifficultyPreset.values.asNameMap()[j['preset']] ?? DifficultyPreset.custom,
         edited: j['edited'] as bool? ?? false,
         objectCount: (j['objectCount'] as num?)?.toInt() ?? 0,
         createdAt: DateTime.tryParse(j['createdAt'] as String? ?? '')?.toLocal() ?? DateTime.now(),
-        lanes: (j['lanes'] as num?)?.toInt() ?? 4,
+        lanes: intOr(j['lanes'], 4, min: 1, max: 10),
         origin: j['origin'] as String?,
       );
 }

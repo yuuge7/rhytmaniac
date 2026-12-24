@@ -1,3 +1,5 @@
+import '../core/util/sane.dart';
+
 enum JudgmentDisplay {
   full('Full'),
   minimal('Minimal'),
@@ -133,23 +135,28 @@ class AppSettings {
       };
 
   /// Settings that travel with a profile export (device-specific ones don't).
-  Map<String, dynamic> portableJson() => toJson()
-    ..remove('exportFolderUri')
-    ..remove('exportFolderName')
-    ..remove('demoInstalled');
+  Map<String, dynamic> portableJson() {
+    final j = toJson();
+    deviceKeys.forEach(j.remove);
+    return j;
+  }
+
+  /// What only means something on this device: folder access granted here,
+  /// and whether its demo song was set up.
+  static const deviceKeys = ['exportFolderUri', 'exportFolderName', 'demoInstalled'];
 
   factory AppSettings.fromJson(Map<String, dynamic>? j, {AppSettings? base}) {
     final b = base ?? const AppSettings();
     if (j == null) return b;
-    double d(String k, double f) => (j[k] as num?)?.toDouble() ?? f;
+    double d(String k, double f, double min, double max) => finiteOr(j[k], f, min: min, max: max);
     return AppSettings(
-      globalOffsetMs: d('globalOffsetMs', b.globalOffsetMs),
-      scrollSpeed: d('scrollSpeed', b.scrollSpeed),
+      globalOffsetMs: d('globalOffsetMs', b.globalOffsetMs, -2000, 2000),
+      scrollSpeed: d('scrollSpeed', b.scrollSpeed, 0.2, 5),
       hitSounds: j['hitSounds'] as bool? ?? b.hitSounds,
-      hitSoundVolume: d('hitSoundVolume', b.hitSoundVolume),
-      musicVolume: d('musicVolume', b.musicVolume),
+      hitSoundVolume: d('hitSoundVolume', b.hitSoundVolume, 0, 1),
+      musicVolume: d('musicVolume', b.musicVolume, 0, 1),
       haptics: j['haptics'] as bool? ?? b.haptics,
-      defaultLanes: (j['defaultLanes'] as num?)?.toInt() ?? b.defaultLanes,
+      defaultLanes: intOr(j['defaultLanes'], b.defaultLanes, min: 3, max: 6),
       judgmentDisplay: JudgmentDisplay.values.asNameMap()[j['judgmentDisplay']] ?? b.judgmentDisplay,
       showHitErrorBar: j['showHitErrorBar'] as bool? ?? b.showHitErrorBar,
       showFps: j['showFps'] as bool? ?? b.showFps,

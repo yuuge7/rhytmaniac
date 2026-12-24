@@ -26,6 +26,7 @@ class AnalysisScreen extends ConsumerStatefulWidget {
 
 class _AnalysisScreenState extends ConsumerState<AnalysisScreen> {
   SongAnalysis? _a;
+  String? _error;
   List<TimeRange> _breaks = const [];
   AudioLease? _lease;
   MusicPlayer get _player => _lease!.player;
@@ -44,12 +45,19 @@ class _AnalysisScreenState extends ConsumerState<AnalysisScreen> {
   @override
   void initState() {
     super.initState();
-    _load();
+    _load().catchError((Object e) {
+      if (mounted) setState(() => _error = 'Could not open the song: $e');
+    });
   }
 
   Future<void> _load() async {
     final services = ref.read(servicesProvider);
     final a = await services.repo.analysis(widget.song.id);
+    if (!mounted) return;
+    if (a == null) {
+      setState(() => _error = 'The beat analysis of this song is missing. Use “Analyze again” in the song menu.');
+      return;
+    }
     final lease = await AppAudio.instance.open(services.paths.sourceFile(widget.song.id, widget.song.sourceFile));
     // Left while loading: dispose() already ran and can't release these.
     if (!mounted) {
@@ -60,7 +68,7 @@ class _AnalysisScreenState extends ConsumerState<AnalysisScreen> {
     _posTimer = Timer.periodic(const Duration(milliseconds: 33), (_) => _poll());
     setState(() {
       _a = a;
-      _breaks = a == null ? const [] : findBreaks(a);
+      _breaks = findBreaks(a);
     });
   }
 
@@ -103,7 +111,14 @@ class _AnalysisScreenState extends ConsumerState<AnalysisScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Beat analysis')),
       body: a == null
-          ? const Center(child: CircularProgressIndicator())
+          ? Center(
+              child: _error == null
+                  ? const CircularProgressIndicator()
+                  : Padding(
+                      padding: const EdgeInsets.all(Space.gutter),
+                      child: Text(_error!, textAlign: TextAlign.center, style: AppText.body(14, color: Palette.mist)),
+                    ),
+            )
           : Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -182,6 +197,8 @@ class _AnalysisScreenState extends ConsumerState<AnalysisScreen> {
                             } else {
                               _follow = true;
                               _lease!.reclaim();
+                              // At the end there is nothing left to play.
+                              if (_player.positionMs >= a.durationMs - 100) _player.seek(0);
                               _player.play();
                               _playing.value = true;
                             }

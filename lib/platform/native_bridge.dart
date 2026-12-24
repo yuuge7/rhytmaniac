@@ -91,9 +91,19 @@ class NativeBridge {
     }
   }
 
+  /// Runs a system picker. A second tap while one is open does nothing.
+  Future<Map<String, dynamic>?> _pick(String method, [Object? args]) async {
+    try {
+      return await _channel.invokeMapMethod<String, dynamic>(method, args);
+    } on PlatformException catch (e) {
+      if (e.code == 'busy') return null;
+      rethrow;
+    }
+  }
+
   /// Opens the system file picker. Returns null if the user backs out.
   Future<PickedFile?> pickFile(List<String> mimeTypes) async {
-    final r = await _channel.invokeMapMethod<String, dynamic>('pickFile', {'mimeTypes': mimeTypes});
+    final r = await _pick('pickFile', {'mimeTypes': mimeTypes});
     if (r == null) return null;
     return PickedFile(
       uri: r['uri'] as String,
@@ -104,7 +114,7 @@ class NativeBridge {
   }
 
   Future<PickedFolder?> pickFolder() async {
-    final r = await _channel.invokeMapMethod<String, dynamic>('pickFolder');
+    final r = await _pick('pickFolder');
     if (r == null) return null;
     return PickedFolder(uri: r['uri'] as String, name: r['name'] as String? ?? 'Folder');
   }

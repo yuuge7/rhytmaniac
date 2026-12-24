@@ -88,32 +88,52 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with SingleTickerPr
   void _tick(Duration _) {
     final c = _clock;
     if (c == null) return;
-    if (_player.playing) c.sync(_player.positionMs);
+    if (!_player.playing) {
+      // The song ended, or something took the music away (a call, the home
+      // screen): stay where it stopped.
+      _halt(_player.positionMs);
+      return;
+    }
+    c.sync(_player.positionMs);
     ed.setTimeFromPlayback(c.timeMs);
-    if (ed.timeMs >= widget.analysis.durationMs) _togglePlay();
+    if (ed.timeMs >= widget.analysis.durationMs) _halt(ed.timeMs);
   }
 
+  /// Stops playback at song time [at].
+  void _halt(double at) {
+    _ticker.stop();
+    _clock = null;
+    ed.playing = false;
+    if (_lease?.current ?? false) _player.pause();
+    ed.seek(at);
+  }
+
+  bool _starting = false;
+
   Future<void> _togglePlay() async {
-    if (_player.playing) {
-      await _player.pause();
-      _ticker.stop();
-      _clock = null;
-      ed.playing = false;
-      ed.seek(ed.timeMs);
-    } else {
+    if (ed.playing) return _halt(ed.timeMs);
+    if (_starting) return;
+    _starting = true;
+    try {
+      if (ed.timeMs >= widget.analysis.durationMs - 50) ed.seek(0);
       _lease!.reclaim();
+      // A test play leaves its own speed and volume behind.
       await _player.setSpeed(ed.playbackRate);
+      await _player.setVolume(1);
       await _player.seek(ed.timeMs);
+      if (!mounted || !_lease!.current) return;
       _clock = SongClock(rate: ed.playbackRate)..start(ed.timeMs);
       ed.playing = true;
       _player.play();
       _ticker.start();
+      setState(() {});
+    } finally {
+      _starting = false;
     }
-    setState(() {});
   }
 
   Future<void> _scrubEnd() async {
-    if (!_player.playing) await _player.seek(ed.timeMs);
+    if (!ed.playing) await _player.seek(ed.timeMs);
   }
 
   Future<bool> _confirmLeave() async {
@@ -130,14 +150,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with SingleTickerPr
         ],
       ),
     );
-    if (r == 'save') {
-      await _save();
-      return true;
-    }
+    if (r == 'save') return _save();
     return r == 'discard';
   }
 
-  Future<void> _save() async {
+  Future<bool>? _saving;
+
+  /// Saves the edits; false when that didn't work. A second call while one
+  /// is running waits for it instead of making another copy.
+  Future<bool> _save() => _saving ??= _saveNow().whenComplete(() => _saving = null);
+
+  Future<bool> _saveNow() async {
+    final progress = ref.read(progressProvider.notifier);
     final m = ed.map;
     final firstSave = !m.edited && ed.savedId == null;
     final id = ed.savedId ?? (m.edited ? m.id : newId());
@@ -150,12 +174,18 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with SingleTickerPr
       circleObjects: m.mode == GameMode.circles ? BeatmapGenerator.renumberCombos(m.circleObjects) : null,
     );
     final rated = saved.copyWith(starRating: starRating(saved));
-    await ref.read(libraryProvider.notifier).saveBeatmap(rated);
-    ed.markSaved(rated);
-    final medals = await ref.read(progressProvider.notifier).bump(Counters.mapsEdited);
-    if (!mounted) return;
+    try {
+      await ref.read(libraryProvider.notifier).saveBeatmap(rated);
+    } catch (e) {
+      if (mounted) showMessage(context, 'Could not save: $e');
+      return false;
+    }
+    if (mounted) ed.markSaved(rated, edited: m);
+    final medals = await progress.bump(Counters.mapsEdited);
+    if (!mounted) return true;
     showMessage(context, 'Saved “${rated.name}” · ${rated.starRating.toStringAsFixed(2)}★');
     announceMedals(context, medals);
+    return true;
   }
 
   Future<void> _regenerate() async {
@@ -183,9 +213,12 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with SingleTickerPr
     ed.apply(out);
   }
 
+  bool _testing = false;
+
   Future<void> _testPlay() async {
-    if (_player.playing) await _togglePlay();
-    if (!mounted) return;
+    if (_testing) return;
+    _testing = true;
+    if (ed.playing) _halt(ed.timeMs);
     final map = ed.map.copyWith(
       circleObjects: ed.map.mode == GameMode.circles ? BeatmapGenerator.renumberCombos(ed.map.circleObjects) : null,
     );
@@ -194,6 +227,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with SingleTickerPr
         request: PlayRequest(song: widget.song, map: map, mods: const Mods(), startMs: ed.timeMs, saveScore: false),
       ),
     ));
+    _testing = false;
   }
 
   @override
@@ -215,7 +249,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with SingleTickerPr
           actions: [
             IconButton(tooltip: 'Undo', onPressed: ed.canUndo ? ed.undo : null, icon: const Icon(Icons.undo_rounded)),
             IconButton(tooltip: 'Redo', onPressed: ed.canRedo ? ed.redo : null, icon: const Icon(Icons.redo_rounded)),
-            IconButton(tooltip: 'Test play from here', onPressed: _testPlay, icon: const Icon(Icons.sports_esports_outlined)),
+            IconButton(tooltip: 'Test play from here', onPressed: _ready ? _testPlay : null, icon: const Icon(Icons.sports_esports_outlined)),
             IconButton(tooltip: 'Save', onPressed: ed.dirty ? _save : null, icon: const Icon(Icons.save_outlined)),
           ],
         ),
@@ -313,9 +347,9 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with SingleTickerPr
         child: Row(children: [
           IconButton.filled(
             style: IconButton.styleFrom(backgroundColor: Palette.action, foregroundColor: Palette.onAction),
-            tooltip: _player.playing ? 'Pause' : 'Play',
+            tooltip: ed.playing ? 'Pause' : 'Play',
             onPressed: _togglePlay,
-            icon: Icon(_player.playing ? Icons.pause_rounded : Icons.play_arrow_rounded),
+            icon: Icon(ed.playing ? Icons.pause_rounded : Icons.play_arrow_rounded),
           ),
           const SizedBox(width: 10),
           Text(_fmtTime(ed.timeMs), style: AppText.data(13, color: Palette.bone)),
@@ -329,7 +363,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with SingleTickerPr
                 visualDensity: VisualDensity.compact,
                 onSelected: (_) async {
                   ed.setRate(r);
-                  if (_player.playing) {
+                  if (ed.playing) {
                     await _player.setSpeed(r);
                     _clock?.rate = r;
                   }
